@@ -151,8 +151,10 @@ impl Settings {
             Some("failed") => EscalatedState::Failed,
             Some(o) => return Err(format!("unknown escalatedState '{o}'")),
         };
+        // Unset resolves to Buffered until spike S5 passes (see ledger ruling); only then may it default to Relay.
         let streaming_mode = match config.streaming_mode.as_deref() {
-            None | Some("relay") => StreamingMode::Relay,
+            None | Some("buffered") => StreamingMode::Buffered,
+            Some("relay") => StreamingMode::Relay,
             Some("buffered") => StreamingMode::Buffered,
             Some(o) => return Err(format!("unknown streamingMode '{o}'")),
         };
@@ -251,7 +253,7 @@ mod tests {
         assert_eq!(s.poll_interval_ms, 500);
         assert_eq!(s.webhook_path, "/fin/webhook");
         assert_eq!(s.card_ttl_ms, 300_000);
-        assert_eq!(s.streaming_mode, StreamingMode::Relay);
+        assert_eq!(s.streaming_mode, StreamingMode::Buffered);
         assert_eq!(s.mode, Mode::Conversation);
         assert_eq!(s.region, "us");
         assert_eq!(s.host, "api.intercom.io");

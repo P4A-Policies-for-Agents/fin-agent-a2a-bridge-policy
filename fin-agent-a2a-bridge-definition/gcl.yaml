@@ -128,7 +128,6 @@ spec:
       enum:
         - relay
         - buffered
-      default: relay
   required:
     - accessToken
     - webhookSecret
