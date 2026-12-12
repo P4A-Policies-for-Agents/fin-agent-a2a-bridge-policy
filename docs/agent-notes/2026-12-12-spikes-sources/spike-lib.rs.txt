@@ -1,0 +1,87 @@
+// Copyright 2026 Salesforce, Inc. All rights reserved.
+//! Fin Agent A2A Bridge: exposes Intercom's Fin Agent API as an A2A v1.0 agent.
+//!
+//! Module map: `a2a` (v1.0 wire layer), `fin` (Intercom wire layer), `store` (gossip-safe
+//! storage), `fold` (task = fold of events), `handlers` (one module per operation family).
+
+#![allow(dead_code)] // modules are filled in by later tasks
+
+use anyhow::{anyhow, Result};
+use pdk::hl::*;
+use pdk::data_storage::DataStorage;
+
+
+#[derive(serde::Deserialize)]
+struct Config {}
+
+#[pdk::hl::entrypoint_flex]
+fn init(abi: &dyn pdk::flex_abi::api::FlexAbi) -> Result<(), anyhow::Error> {
+    abi.setup()?;
+    Ok(())
+}
+
+// SPIKE (Task 6): throwaway entrypoint, reverted before commit.
+#[entrypoint]
+async fn configure(
+    launcher: Launcher,
+    Configuration(bytes): Configuration,
+    client: HttpClient,
+    store_builder: pdk::data_storage::DataStorageBuilder,
+) -> Result<()> {
+    let _config: Config = serde_json::from_slice(&bytes).map_err(|e| anyhow!("cfg: {e}"))?;
+    let remote = store_builder.remote("spike", 60_000);
+    let local = store_builder.local("spike-local");
+    let filter = on_request(|rs: RequestState| spike(rs, &client, &remote, &local));
+    launcher.launch(filter).await?;
+    Ok(())
+}
+
+async fn spike<R: DataStorage, L: DataStorage>(rs: RequestState, client: &HttpClient, remote: &R, local: &L) -> Flow<()> {
+            let headers_state = rs.into_headers_state().await;
+            let path = headers_state.handler().header(":path").unwrap_or_default();
+            if path.starts_with("/spike/s1") {
+                let svc: Service = match pdk::serde::deserialize_service(serde_json::Value::String("http://backend:80".to_string())) {
+                    Ok(s) => s,
+                    Err(e) => return Flow::Break(Response::new(200).with_body(format!("S1 svc err {e}"))),
+                };
+                let cluster = svc.cluster_name().to_string();
+                let r = client.request(&svc).path("/s1-upstream").headers(vec![("X-Spike", "s1")]).get().await;
+                let body = match r {
+                    Ok(resp) => format!("S1 ok status={} body={}", resp.status_code(), String::from_utf8_lossy(resp.body())),
+                    Err(e) => format!("S1 err {e}"),
+                };
+                return Flow::Break(Response::new(200).with_body(body));
+            }
+            if path.starts_with("/spike/s4") {
+                let body = "event: a\ndata: {\"n\":1}\n\ndata: {\"n\":2,\"t\":\"h\\u00e9llo\"}\n\n: heartbeat\n\ndata: [DONE]\n\n";
+                return Flow::Break(
+                    Response::new(200)
+                        .with_headers(vec![
+                            ("content-type".to_string(), "text/event-stream".to_string()),
+                            ("cache-control".to_string(), "no-cache".to_string()),
+                        ])
+                        .with_body(body.to_string()),
+                );
+            }
+            if path.starts_with("/spike/s2") {
+                let mut out = String::new();
+                for (name, st) in [("remote", 0u8), ("local", 1u8)] {
+                    let t0 = std::time::Instant::now();
+                    let res = if st == 0 {
+                        remote.store("k", &pdk::data_storage::StoreMode::Always, &"v".to_string()).await.map_err(|e| format!("{e:?}"))
+                    } else {
+                        local.store("k", &pdk::data_storage::StoreMode::Always, &"v".to_string()).await.map_err(|e| format!("{e:?}"))
+                    };
+                    let t1 = t0.elapsed();
+                    let got = if st == 0 {
+                        remote.get::<String>("k").await.map(|o| o.map(|x| x.0)).map_err(|e| format!("{e:?}"))
+                    } else {
+                        local.get::<String>("k").await.map(|o| o.map(|x| x.0)).map_err(|e| format!("{e:?}"))
+                    };
+                    let t2 = t0.elapsed();
+                    out.push_str(&format!("{name}: store={res:?} in {t1:?}; get={got:?} total {t2:?}\n"));
+                }
+                return Flow::Break(Response::new(200).with_body(out));
+            }
+            Flow::Continue(())
+}
