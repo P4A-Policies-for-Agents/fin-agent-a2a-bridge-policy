@@ -170,5 +170,13 @@ mod tests {
         let a = Store::new(&fake, "a");
         fake.plant("pod:a:esc:m", "not json");
         assert_eq!(block_on(a.claim_escalation("m", 1)).unwrap(), ClaimOutcome::Won);
+
+        // A corrupt record on another replica's key is ignored.
+        let fake = FakeStorage::default();
+        let a = Store::new(&fake, "a");
+        block_on(a.register_replica()).unwrap();
+        block_on(Store::new(&fake, "b").register_replica()).unwrap();
+        fake.plant("pod:b:esc:m", "not json");
+        assert_eq!(block_on(a.claim_escalation("m", 1)).unwrap(), ClaimOutcome::Won);
     }
 }

@@ -81,14 +81,23 @@ sanitizer the Agent Card applies (`[A-Za-z0-9_-]{1,64}`). Anything else is `Inva
   can proceed). A retry finds `Done` on any replica and returns the same task with no second
   Fin call; a retry while another call is in flight gets `Upstream` ("already in progress").
   A `Claimed` record older than 30 s is treated as abandoned (replica died) and may be
-  re-claimed. Known gap: if Fin accepted the escalation but the ack was unusable, or the
-  replica died before writing `Done`, a retry escalates again; the alternative (blocking
-  retries) would strand the caller. The header, user message and escalated status are written
-  idempotently from the claim (existing header, deterministic event ids), so a retry also
-  repairs a task whose bookkeeping was cut short.
+  re-claimed. This assumes replica clocks within about 20 s; a clock running ahead delays
+  the re-claim after a crash by skew + 30 s, capped by the storage TTL.
+  Known gaps (the price of the own-key `Absent` design and of not blocking retries):
+  - A retry "finds `Done`" only once the record has replicated. A retry landing on another
+    replica before `Claimed` (or `Done`) has gossiped can escalate twice.
+  - If Fin accepted the escalation but the ack was unusable, or the replica died before
+    writing `Done`, a retry escalates again.
+  - If writing `Done` fails, the task is still created, but a retry after 30 s escalates
+    again (within 30 s it is refused as in progress).
+  The header, user message and escalated status are written idempotently from the claim
+  (existing header, deterministic event ids), so a retry also repairs a task whose
+  bookkeeping was cut short.
 - **Escalating an already escalated task:** an idempotent no-op. When the task's latest
   status is `escalated` (from a previous escalate or Fin's webhook), the current task is
   returned and Fin is not called again; a later `awaiting_user_reply` status re-enables it.
+  The second escalate's text is neither sent to Fin nor recorded. `ask` still works on an
+  escalated task (it is `INPUT_REQUIRED` under the default `escalatedState`).
 - **Procedures:** the path is built in one place (`fin::client::procedure_run_path`).
   **Unverified:** `/fin/procedures/{id}/run` is assumed from the capabilities listing shape;
   the probed workspace had no procedures. `/fin/escalate` is live-verified as `POST`; its body

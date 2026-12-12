@@ -43,7 +43,8 @@ mod pipeline {
     const FIN_HOST: &str = "api.intercom.io";
     const TOKEN: &str = "tok-secret-123";
     /// The conversation id Fin assigns to a user-only escalation in these tests.
-    const FIN_ESCALATION_ID: &str = "fin-esc-conv-1";
+    /// Fin's conversation id for alice's user-only escalation (see `echo_ack`).
+    const FIN_ESCALATION_ID: &str = "fin-esc-conv-alice";
 
     /// Every Fin call the mock saw: (path, JSON body).
     type Calls = Rc<RefCell<Vec<(String, Value)>>>;
@@ -64,9 +65,11 @@ mod pipeline {
 
     /// Acknowledges like Fin: echoes the request's conversation_id.
     fn echo_ack(_path: &str, body: &Value) -> UnitHttpResponse {
-        // A user-only escalate carries no conversation_id: Fin answers with ITS OWN id, which
-        // is deliberately different from any id the policy mints.
-        let id = body.get("conversation_id").cloned().unwrap_or_else(|| json!(FIN_ESCALATION_ID));
+        // A user-only escalate carries no conversation_id: Fin answers with ITS OWN id (one per
+        // user), which is deliberately different from any id the policy mints.
+        let id = body.get("conversation_id").cloned().unwrap_or_else(|| {
+            json!(format!("fin-esc-conv-{}", body["user"]["id"].as_str().unwrap_or("unknown")))
+        });
         let ack = json!({"conversation_id": id, "status": "thinking"});
         UnitHttpResponse::new(200).with_header("content-type", "application/json").with_body(ack.to_string())
     }
@@ -1172,10 +1175,13 @@ mod pipeline {
         assert_eq!(calls_to(&calls, "/fin/escalate").len(), 1);
         let id = |r: &UnitHttpResponse| body(r)["result"]["task"]["id"].clone();
         assert_eq!(id(&first), id(&second));
-        // Another message is another escalation; another user's identical messageId is theirs.
+        // Another message is another escalation; another user's identical messageId is a
+        // separate escalation that yields that user's own task under Fin's id for them.
         send_skill(&mut t, "alice", "m2", None, "escalate");
-        send_skill(&mut t, "bob", "m1", None, "escalate");
+        let bob = send_skill(&mut t, "bob", "m1", None, "escalate");
         assert_eq!(calls_to(&calls, "/fin/escalate").len(), 3);
+        assert_eq!(body(&bob)["result"]["task"]["id"], "fin-esc-conv-bob", "{bob:?}");
+        assert_ne!(id(&bob), id(&first));
     }
 
     #[test]
