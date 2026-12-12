@@ -1,0 +1,10 @@
+.envrc
+target/
+.DS_Store
+.env
+.env.*
+!.env.example
+
+# Local workflow artifacts (planning docs carry local paths; SDD scratch)
+.superpowers/
+docs/superpowers/
