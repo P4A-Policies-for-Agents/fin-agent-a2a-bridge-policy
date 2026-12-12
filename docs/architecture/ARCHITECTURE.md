@@ -98,13 +98,14 @@ and follows the normal version and identity rules.
   At most 50 procedures; ids must match `[A-Za-z0-9_-]{1,64}` (others are skipped) so the
   skill id maps back to the procedure id. Names and descriptions are untrusted Fin text: they
   stay in (or are put into) `<untrusted-content>` tags, are length-capped (100/500 characters)
-  and a closing tag inside the text is escaped. The Fin token never appears in the card.
+  a closing tag inside the text is escaped, control characters become spaces, and an existing opening tag is kept only if it is at most 64 characters of simple `name="value"` attributes (otherwise replaced by the bare tag). The Fin token never appears in the card.
 - **Security:** no `securitySchemes` are declared; the description states that authentication
   is the operator's gateway policies' responsibility. The policy enforces no API key itself.
 - **Cache:** only the procedures are cached (the URL is rendered per request, so a forged
   `Host` cannot poison the cache). Each replica writes its own `pod:{r}:card` with a plain put
-  (value: `fetched_at_ms`, `valid_for_ms`, discovery user, procedures); readers take the
-  freshest entry across replicas; nothing is deleted. Valid for `cardTtlMs`.
+  (value: `fetched_at_ms`, `valid_for_ms`, discovery user, procedures; nothing request-derived); readers take the
+  freshest entry across replicas; nothing is deleted. Valid for `cardTtlMs`. There is no
+  single-flight: when an entry expires, concurrent requests may each call Fin once.
 - **Failure:** a capabilities failure (transport, non-2xx, bad JSON) serves the static skills
   with HTTP 200 and caches that outcome for `min(cardTtlMs, 30000)` ms, so a failing Fin is not
   called on every card request. Logs carry neither the token nor the body.

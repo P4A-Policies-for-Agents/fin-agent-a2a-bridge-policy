@@ -18,8 +18,6 @@ pub struct CardEntry {
     pub valid_for_ms: u64,
     /// The discovery user the procedures were fetched for; a changed setting invalidates it.
     pub discovery_user: String,
-    /// True when the fetch failed and `procedures` is the static fallback (empty).
-    pub failed: bool,
     pub procedures: Vec<Procedure>,
 }
 
@@ -59,7 +57,7 @@ mod tests {
 
     fn entry(at: u64, valid: u64, user: &str, id: &str) -> CardEntry {
         let procedures = vec![Procedure { id: id.into(), name: "n".into(), description: "d".into() }];
-        CardEntry { fetched_at_ms: at, valid_for_ms: valid, discovery_user: user.into(), failed: false, procedures }
+        CardEntry { fetched_at_ms: at, valid_for_ms: valid, discovery_user: user.into(), procedures }
     }
 
     /// FakeStorage path: freshest-across-replicas read, own-key writes, no deletes.
@@ -88,13 +86,23 @@ mod tests {
         });
     }
 
+    /// The stored value holds only Fin-derived data: nothing from the request (URL, Host).
+    #[test]
+    fn card_entry_has_no_request_derived_field() {
+        let v = serde_json::to_value(entry(1, 2, "svc", "p")).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["discovery_user", "fetched_at_ms", "procedures", "valid_for_ms"]);
+    }
+
     #[test]
     fn per_entry_validity_and_corrupt_values() {
         let fake = FakeStorage::default();
         let a = Store::new(&fake, "a");
         block_on(async {
+            // A failure fallback is an entry with a short window and no procedures.
             let mut failed = entry(1_000, 30_000, "svc", "x");
-            failed.failed = true;
+            failed.procedures.clear();
             a.save_card(&failed).await.unwrap();
             assert!(a.fresh_card(30_999, "svc").await.is_some());
             assert!(a.fresh_card(31_000, "svc").await.is_none());

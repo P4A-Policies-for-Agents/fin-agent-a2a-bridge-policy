@@ -50,7 +50,8 @@ pub async fn extended<S: DataStorage>(ctx: &Ctx<'_, S>, user: &str) -> Result<Va
 }
 
 /// Procedures for the public card: the freshest cached entry, else a Fin fetch whose
-/// outcome (success or failure) is cached.
+/// outcome (success or failure) is cached. There is no single-flight: when an entry expires,
+/// concurrent requests (on any replica) may each call Fin once before one write lands.
 async fn discovered<S: DataStorage>(ctx: &Ctx<'_, S>, user: &str) -> Vec<Procedure> {
     let now = now_ms(ctx);
     if let Some(entry) = ctx.store.fresh_card(now, user).await {
@@ -62,14 +63,12 @@ async fn discovered<S: DataStorage>(ctx: &Ctx<'_, S>, user: &str) -> Vec<Procedu
             fetched_at_ms: now,
             valid_for_ms: ctx.settings.card_ttl_ms,
             discovery_user: user.to_string(),
-            failed: false,
             procedures: procedures.clone(),
         },
         Err(_) => CardEntry {
             fetched_at_ms: now,
             valid_for_ms: ctx.settings.card_ttl_ms.min(FAILURE_CACHE_MS),
             discovery_user: user.to_string(),
-            failed: true,
             procedures: Vec::new(),
         },
     };

@@ -1099,4 +1099,43 @@ mod pipeline {
         assert_eq!(card["capabilities"]["pushNotifications"], true);
         assert!(card["description"].as_str().unwrap_or_default().contains("allow-list"));
     }
+
+    #[test]
+    fn forged_host_header_not_stored_in_card_cache() {
+        let payload = procedures_json(&[("p1", "Refund", "Refund an order")]);
+        let (mut t, calls) = tester_with(json!({"discoveryUserId": "svc"}), capabilities_responder(payload));
+        let first = t.request(UnitHttpRequest::get().with_path(CARD_PATH).with_header("host", "evil.example").with_header("x-forwarded-proto", "http"));
+        assert_eq!(body(&first)["supportedInterfaces"][0]["url"], "http://evil.example/");
+        let second = t.request(card_request());
+        let second = body(&second);
+        assert_eq!(second["supportedInterfaces"][0]["url"], "https://gw.example.com/");
+        assert!(!second.to_string().contains("evil.example"), "the first request's URL is not cached");
+        assert_eq!(capabilities_calls(&calls), 1, "second request is a cache hit, yet renders its own URL");
+        assert_eq!(skill_ids(&second), ["ask", "escalate", "run_procedure_p1"]);
+        // The stored value's shape (no URL field) is asserted in `store::card`.
+    }
+
+    #[test]
+    fn extended_card_isolates_users() {
+        let responder: Responder = Rc::new(|_: &str, body: &Value| {
+            let id = match body["user"]["id"].as_str() {
+                Some("alice") => "alice_proc",
+                Some("bob") => "bob_proc",
+                _ => "svc_proc",
+            };
+            UnitHttpResponse::new(200).with_body(procedures_json(&[(id, "N", "D")]))
+        });
+        let (mut t, _) = tester_with(json!({"discoveryUserId": "svc"}), responder);
+        let ids = |r: &UnitHttpResponse| skill_ids(&body(r)["result"]);
+        let alice = t.request(rpc_as(Some("alice"), "GetExtendedAgentCard", json!({})));
+        let bob = t.request(rpc_as(Some("bob"), "GetExtendedAgentCard", json!({})));
+        assert_eq!(ids(&alice), ["ask", "escalate", "run_procedure_alice_proc"]);
+        assert_eq!(ids(&bob), ["ask", "escalate", "run_procedure_bob_proc"]);
+        // The public card (served before and after) shows only the discovery user's skills.
+        assert_eq!(skill_ids(&get_card(&mut t)), ["ask", "escalate", "run_procedure_svc_proc"]);
+        let alice_again = t.request(rpc_as(Some("alice"), "GetExtendedAgentCard", json!({})));
+        assert_eq!(ids(&alice_again), ["ask", "escalate", "run_procedure_alice_proc"]);
+        let public = get_card(&mut t).to_string();
+        assert!(!public.contains("alice_proc") && !public.contains("bob_proc"));
+    }
 }
