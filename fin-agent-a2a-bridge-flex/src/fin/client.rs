@@ -76,12 +76,16 @@ pub fn ask_request(conversation_id: &str, user_id: &str, text: &str, now_ms: u64
 }
 
 /// `message` is optional for procedures; Fin ignores `author` there.
-pub fn procedure_request(procedure_id: &str, conversation_id: &str, user_id: &str, text: Option<&str>) -> FinRequest {
+pub fn procedure_request(procedure_id: &str, conversation_id: &str, user_id: &str, text: Option<&str>) -> Result<FinRequest, FinError> {
+    // "." / ".." (also as %2E) are dot-segments a normalizing receiver would resolve away.
+    if !procedure_id.is_empty() && procedure_id.bytes().all(|b| b == b'.') {
+        return Err(FinError::BadResponse("invalid procedure id"));
+    }
     let mut body = json!({ "conversation_id": conversation_id, "user": { "id": user_id } });
     if let (Some(t), Some(obj)) = (text, body.as_object_mut()) {
         obj.insert("message".to_string(), json!({ "author": "user", "body": t }));
     }
-    FinRequest { path: format!("/fin/procedures/{}/run", encode_segment(procedure_id)), body: body.to_string() }
+    Ok(FinRequest { path: format!("/fin/procedures/{}/run", encode_segment(procedure_id)), body: body.to_string() })
 }
 
 /// Fin accepts exactly one of `conversation_id` or `user` on escalate.
@@ -116,10 +120,6 @@ pub fn capabilities_request() -> FinRequest {
 
 /// Percent-encode one path segment (RFC 3986 unreserved characters pass through).
 fn encode_segment(s: &str) -> String {
-    // A segment made only of dots ("." / "..") would be normalized away; encode each dot.
-    if !s.is_empty() && s.bytes().all(|b| b == b'.') {
-        return "%2E".repeat(s.len());
-    }
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -224,13 +224,13 @@ mod tests {
         assert_eq!(a.path, "/fin/ask");
         assert_eq!(json(&a)["conversation_id"], "conv-2");
 
-        let p = procedure_request("proc 1/x", "conv-1", "user-9", Some("go"));
+        let p = procedure_request("proc 1/x", "conv-1", "user-9", Some("go")).unwrap();
         assert_eq!(p.path, "/fin/procedures/proc%201%2Fx/run");
         let v = json(&p);
         assert_eq!(v["conversation_id"], "conv-1");
         assert_eq!(v["user"]["id"], "user-9");
         assert_eq!(v["message"]["body"], "go");
-        let p2 = procedure_request("p", "conv-1", "user-9", None);
+        let p2 = procedure_request("p", "conv-1", "user-9", None).unwrap();
         assert!(json(&p2).get("message").is_none());
 
         let c = csat_request("conv-1", "good", Some("thanks"));
@@ -298,11 +298,14 @@ mod tests {
     }
 
     #[test]
-    fn procedure_id_dot_segments_are_encoded() {
-        assert_eq!(procedure_request("..", "c", "u", None).path, "/fin/procedures/%2E%2E/run");
-        assert_eq!(procedure_request(".", "c", "u", None).path, "/fin/procedures/%2E/run");
-        assert_eq!(procedure_request("proc_123", "c", "u", None).path, "/fin/procedures/proc_123/run");
-        assert_eq!(procedure_request("a.b", "c", "u", None).path, "/fin/procedures/a.b/run");
+    fn procedure_id_of_only_dots_is_rejected() {
+        for id in [".", "..", "..."] {
+            let e = procedure_request(id, "c", "u", None).unwrap_err();
+            assert!(!format!("{e:?}{e}").contains(id) || id == "." , "no echo");
+            assert!(matches!(e, FinError::BadResponse(_)));
+        }
+        assert_eq!(procedure_request("proc_123", "c", "u", None).unwrap().path, "/fin/procedures/proc_123/run");
+        assert_eq!(procedure_request("a.b", "c", "u", None).unwrap().path, "/fin/procedures/a.b/run");
     }
 
     #[test]
