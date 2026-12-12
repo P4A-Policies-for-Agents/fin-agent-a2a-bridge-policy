@@ -872,11 +872,14 @@ name = "fin_agent_a2a_bridge_policy"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hmac 0.12.1",
  "pdk",
  "pdk-test",
  "pdk-unit",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "subtle",
 ]
 
 [[package]]

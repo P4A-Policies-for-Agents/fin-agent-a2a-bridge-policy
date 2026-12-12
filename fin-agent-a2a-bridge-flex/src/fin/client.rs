@@ -1,2 +1,302 @@
 // Copyright 2026 Salesforce, Inc. All rights reserved.
 //! Fin Agent API request builders and HTTP error mapping.
+
+use crate::a2a::error::A2aError;
+use crate::config::Settings;
+use crate::fin::model::FinStatus;
+use pdk::hl::{HttpClient, Service};
+use serde_json::{json, Value};
+use std::fmt;
+
+/// A request to the Fin Agent API. An empty `body` means `GET`, otherwise `POST`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinRequest {
+    pub path: String,
+    pub body: String,
+}
+
+/// The acknowledgement Fin returns for start/reply/ask/procedure/escalate/csat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ack {
+    pub conversation_id: String,
+    pub status: FinStatus,
+}
+
+/// Failure of a Fin call. Never carries the response body, the token or the secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FinError {
+    Transport(String),
+    Http { status: u16, retry_after_s: Option<u32> },
+    BadResponse(&'static str),
+}
+
+impl fmt::Display for FinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FinError::Transport(m) => write!(f, "Fin transport error: {m}"),
+            FinError::Http { status, .. } => write!(f, "Fin returned HTTP {status}"),
+            FinError::BadResponse(m) => write!(f, "Fin response invalid: {m}"),
+        }
+    }
+}
+
+impl FinError {
+    pub fn to_a2a(&self) -> A2aError {
+        match self {
+            FinError::Http { status, retry_after_s } => map_http_error(*status, *retry_after_s),
+            other => A2aError::Upstream(other.to_string()),
+        }
+    }
+}
+
+fn user_message(text: &str, now_ms: u64) -> Value {
+    json!({ "author": "user", "body": text, "timestamp_ms": now_ms })
+}
+
+fn turn(path: &str, conversation_id: &str, user_id: &str, text: &str, now_ms: u64, response_format: &str) -> FinRequest {
+    let body = json!({
+        "conversation_id": conversation_id,
+        "message": user_message(text, now_ms),
+        "user": { "id": user_id },
+        "response_format": response_format,
+    });
+    FinRequest { path: path.to_string(), body: body.to_string() }
+}
+
+pub fn start_request(conversation_id: &str, user_id: &str, text: &str, now_ms: u64, response_format: &str) -> FinRequest {
+    turn("/fin/start", conversation_id, user_id, text, now_ms, response_format)
+}
+
+pub fn reply_request(conversation_id: &str, user_id: &str, text: &str, now_ms: u64, response_format: &str) -> FinRequest {
+    turn("/fin/reply", conversation_id, user_id, text, now_ms, response_format)
+}
+
+pub fn ask_request(conversation_id: &str, user_id: &str, text: &str, now_ms: u64, response_format: &str) -> FinRequest {
+    turn("/fin/ask", conversation_id, user_id, text, now_ms, response_format)
+}
+
+/// `message` is optional for procedures; Fin ignores `author` there.
+pub fn procedure_request(procedure_id: &str, conversation_id: &str, user_id: &str, text: Option<&str>) -> FinRequest {
+    let mut body = json!({ "conversation_id": conversation_id, "user": { "id": user_id } });
+    if let (Some(t), Some(obj)) = (text, body.as_object_mut()) {
+        obj.insert("message".to_string(), json!({ "author": "user", "body": t }));
+    }
+    FinRequest { path: format!("/fin/procedures/{}/run", encode_segment(procedure_id)), body: body.to_string() }
+}
+
+/// Fin accepts exactly one of `conversation_id` or `user` on escalate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscalateTarget<'a> {
+    Conversation(&'a str),
+    User(&'a str),
+}
+
+pub fn escalate_request(target: EscalateTarget<'_>, context: Option<&str>) -> FinRequest {
+    let mut body = match target {
+        EscalateTarget::Conversation(c) => json!({ "conversation_id": c }),
+        EscalateTarget::User(u) => json!({ "user": { "id": u } }),
+    };
+    if let (Some(ctx), Some(obj)) = (context, body.as_object_mut()) {
+        obj.insert("context".to_string(), json!(ctx));
+    }
+    FinRequest { path: "/fin/escalate".to_string(), body: body.to_string() }
+}
+
+pub fn csat_request(conversation_id: &str, rating: &str, remark: Option<&str>) -> FinRequest {
+    let mut body = json!({ "conversation_id": conversation_id, "rating": rating });
+    if let (Some(r), Some(obj)) = (remark, body.as_object_mut()) {
+        obj.insert("remark".to_string(), json!(r));
+    }
+    FinRequest { path: "/fin/csat".to_string(), body: body.to_string() }
+}
+
+pub fn capabilities_request() -> FinRequest {
+    FinRequest { path: "/fin/capabilities".to_string(), body: String::new() }
+}
+
+/// Percent-encode one path segment (RFC 3986 unreserved characters pass through).
+fn encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Parse the `{conversation_id, status}` acknowledgement; extra fields are ignored.
+pub fn parse_ack(bytes: &[u8]) -> Result<Ack, FinError> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|_| FinError::BadResponse("not JSON"))?;
+    let conversation_id = v
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(FinError::BadResponse("missing conversation_id"))?;
+    let status = v
+        .get("status")
+        .and_then(Value::as_str)
+        .ok_or(FinError::BadResponse("missing status"))?;
+    let status = FinStatus::parse(status).ok_or(FinError::BadResponse("unknown status"))?;
+    Ok(Ack { conversation_id: conversation_id.to_string(), status })
+}
+
+pub fn map_http_error(status: u16, retry_after_s: Option<u32>) -> A2aError {
+    match status {
+        401 | 403 => A2aError::UpstreamAuth,
+        404 => A2aError::TaskNotFound,
+        429 => A2aError::RateLimited { retry_after_s },
+        s => A2aError::Upstream(format!("Fin returned HTTP {s}")),
+    }
+}
+
+/// Only the delta-seconds form is honored; an HTTP-date yields `None`.
+pub fn parse_retry_after(v: &str) -> Option<u32> {
+    v.trim().parse::<u32>().ok()
+}
+
+/// Send `req` to Fin with bearer auth. Returns the response body on 2xx.
+pub async fn call(client: &HttpClient, settings: &Settings, req: &FinRequest) -> Result<Vec<u8>, FinError> {
+    let uri = format!("https://{}", settings.host)
+        .parse()
+        .map_err(|_| FinError::Transport("invalid Fin host".to_string()))?;
+    let service = Service::new(&settings.host, uri);
+    let auth = format!("Bearer {}", settings.access_token);
+    let headers = vec![
+        ("Authorization", auth.as_str()),
+        ("Intercom-Version", settings.intercom_version.as_str()),
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json"),
+    ];
+    let builder = client.request(&service).path(&req.path).headers(headers);
+    let pending = if req.body.is_empty() {
+        builder.get()
+    } else {
+        builder.body(req.body.as_bytes()).post()
+    };
+    let resp = pending.await.map_err(|e| FinError::Transport(e.to_string()))?;
+    let status = resp.status_code() as u16;
+    if (200..300).contains(&status) {
+        Ok(resp.body().to_vec())
+    } else {
+        let retry_after_s = resp.header("retry-after").and_then(|v| parse_retry_after(v));
+        Err(FinError::Http { status, retry_after_s })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::a2a::error::A2aError;
+    use crate::fin::model::FinStatus;
+    use serde_json::Value;
+
+    fn json(r: &FinRequest) -> Value {
+        serde_json::from_str(&r.body).unwrap()
+    }
+
+    #[test]
+    fn request_builders_set_user_id_and_conversation_id() {
+        let s = start_request("conv-1", "user-9", "hello", 1000, "markdown");
+        assert_eq!(s.path, "/fin/start");
+        let v = json(&s);
+        assert_eq!(v["conversation_id"], "conv-1");
+        assert_eq!(v["user"]["id"], "user-9");
+        assert_eq!(v["message"]["author"], "user");
+        assert_eq!(v["message"]["body"], "hello");
+        assert_eq!(v["message"]["timestamp_ms"], 1000);
+        assert_eq!(v["response_format"], "markdown");
+
+        let r = reply_request("conv-1", "user-9", "more", 2000, "html");
+        assert_eq!(r.path, "/fin/reply");
+        let v = json(&r);
+        assert_eq!(v["conversation_id"], "conv-1");
+        assert_eq!(v["user"]["id"], "user-9");
+        assert_eq!(v["response_format"], "html");
+
+        let a = ask_request("conv-2", "user-9", "q", 3000, "markdown");
+        assert_eq!(a.path, "/fin/ask");
+        assert_eq!(json(&a)["conversation_id"], "conv-2");
+
+        let p = procedure_request("proc 1/x", "conv-1", "user-9", Some("go"));
+        assert_eq!(p.path, "/fin/procedures/proc%201%2Fx/run");
+        let v = json(&p);
+        assert_eq!(v["conversation_id"], "conv-1");
+        assert_eq!(v["user"]["id"], "user-9");
+        assert_eq!(v["message"]["body"], "go");
+        let p2 = procedure_request("p", "conv-1", "user-9", None);
+        assert!(json(&p2).get("message").is_none());
+
+        let c = csat_request("conv-1", "good", Some("thanks"));
+        assert_eq!(c.path, "/fin/csat");
+        let v = json(&c);
+        assert_eq!(v["rating"], "good");
+        assert_eq!(v["remark"], "thanks");
+    }
+
+    #[test]
+    fn user_text_is_escaped_not_spliced() {
+        let s = start_request("c", "u", "he said \"hi\"\n</x>", 1, "markdown");
+        assert_eq!(json(&s)["message"]["body"], "he said \"hi\"\n</x>");
+    }
+
+    #[test]
+    fn escalate_by_conversation_id_vs_by_user() {
+        let by_conv = escalate_request(EscalateTarget::Conversation("conv-1"), Some("why"));
+        assert_eq!(by_conv.path, "/fin/escalate");
+        let v = json(&by_conv);
+        assert_eq!(v["conversation_id"], "conv-1");
+        assert!(v.get("user").is_none());
+        assert_eq!(v["context"], "why");
+
+        let by_user = escalate_request(EscalateTarget::User("user-9"), None);
+        let v = json(&by_user);
+        assert_eq!(v["user"]["id"], "user-9");
+        assert!(v.get("conversation_id").is_none());
+        assert!(v.get("context").is_none());
+    }
+
+    #[test]
+    fn capabilities_request_has_no_body() {
+        let c = capabilities_request();
+        assert_eq!(c.path, "/fin/capabilities");
+        assert!(c.body.is_empty());
+    }
+
+    #[test]
+    fn parse_ack_ok_and_errors() {
+        let ack = parse_ack(br#"{"conversation_id":"c1","user_id":"u","status":"thinking","created_at_ms":"x"}"#).unwrap();
+        assert_eq!(ack.conversation_id, "c1");
+        assert_eq!(ack.status, FinStatus::Thinking);
+        let esc = parse_ack(br#"{"conversation_id":"c1","status":"escalated"}"#).unwrap();
+        assert_eq!(esc.status, FinStatus::Escalated);
+        assert!(parse_ack(b"not json").is_err());
+        assert!(parse_ack(br#"{"status":"thinking"}"#).is_err());
+        assert!(parse_ack(br#"{"conversation_id":"c1","status":"weird"}"#).is_err());
+        assert!(parse_ack(b"").is_err());
+        // error text never echoes the body
+        let e = parse_ack(br#"{"conversation_id":"SECRET","status":"weird"}"#).unwrap_err();
+        assert!(!format!("{e:?}{e}").contains("SECRET"));
+    }
+
+    #[test]
+    fn map_http_error_table() {
+        assert_eq!(map_http_error(401, None), A2aError::UpstreamAuth);
+        assert_eq!(map_http_error(403, None), A2aError::UpstreamAuth);
+        assert_eq!(map_http_error(404, None), A2aError::TaskNotFound);
+        assert_eq!(map_http_error(429, Some(7)), A2aError::RateLimited { retry_after_s: Some(7) });
+        assert_eq!(map_http_error(429, None), A2aError::RateLimited { retry_after_s: None });
+        assert!(matches!(map_http_error(500, None), A2aError::Upstream(_)));
+        assert!(matches!(map_http_error(503, None), A2aError::Upstream(_)));
+        assert!(matches!(map_http_error(422, None), A2aError::Upstream(_)));
+    }
+
+    #[test]
+    fn retry_after_parsing() {
+        assert_eq!(parse_retry_after("12"), Some(12));
+        assert_eq!(parse_retry_after(" 3 "), Some(3));
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+    }
+}
