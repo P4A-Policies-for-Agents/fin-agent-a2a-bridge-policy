@@ -36,6 +36,22 @@ impl<S: DataStorage> Store<'_, S> {
         .await
     }
 
+    /// Records that this replica has seen webhook event `event_id` (`Absent` write on
+    /// `pod:{r}:seen:{eventId}`). `Ok(true)` the first time, `Ok(false)` on a redelivery.
+    ///
+    /// The store never deletes, so the marker lives until the storage TTL expires it; a
+    /// redelivery after that window is treated as new (the own-list dedupe in
+    /// [`Store::append_event`] still stops a duplicate append while the event list lives).
+    /// Per replica: a redelivery that lands on another replica is first-seen there.
+    pub async fn mark_seen(&self, event_id: &str) -> Result<bool, StoreError> {
+        let key = self.own_key(&format!("seen:{event_id}"));
+        match self.put(&key, &StoreMode::Absent, &1u8).await {
+            Ok(()) => Ok(true),
+            Err(StoreError::CasConflict) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// All known events of a conversation across replicas, de-duped by id, oldest first.
     /// Unreadable replicas are skipped; an unknown conversation yields an empty list.
     pub async fn load_events(&self, conversation_id: &str) -> Vec<FinEvent> {

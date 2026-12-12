@@ -6,8 +6,6 @@
 //! `identity` (caller user id), `guard` (size and rate caps).
 
 mod a2a;
-// TODO(Task 8): remove once the webhook handler uses it (RFC 3339 parsing).
-#[allow(dead_code)]
 mod civil;
 mod config;
 mod fin;
@@ -182,7 +180,7 @@ fn is_agent_card_path(path_only: &str, base: &str) -> bool {
 
 /// The request filter.
 ///
-/// Order: agent card and webhook paths first (pass-through until Tasks 11 and 8), then
+/// Order: agent card path first (pass-through until Task 11), the webhook path, then
 /// A2A classification, the body-size cap, the version gate on the classified binding, the
 /// caller identity, and the operation handler.
 async fn dispatch<S: DataStorage>(rs: RequestState, client: HttpClient, env: &Env<S>) -> Flow<()> {
@@ -202,8 +200,16 @@ async fn dispatch<S: DataStorage>(rs: RequestState, client: HttpClient, env: &En
     if is_agent_card_path(path_only, &env.base_path) {
         return Flow::Continue(()); // TODO(Task 11): serve the agent card.
     }
+    // Fin webhooks are not A2A traffic: handled before classification and the version gate.
     if path_only == env.settings.webhook_path && method.eq_ignore_ascii_case("POST") {
-        return Flow::Continue(()); // TODO(Task 8): verify and ingest Fin webhooks.
+        let declared = h.header("content-length").and_then(|v| v.trim().parse::<usize>().ok());
+        if declared.is_some_and(|n| n > handlers::webhook::MAX_WEBHOOK_BODY_BYTES) {
+            return respond(handlers::webhook::payload_too_large(), Vec::new());
+        }
+        let signature = h.header(fin::webhook::SIGNATURE_HEADER);
+        let state = headers_state.into_headers_body_state().await;
+        let body = state.handler().body();
+        return respond(handlers::webhook::handle(&env.settings, &store, &body, signature.as_deref()).await, Vec::new());
     }
 
     // Classify on headers alone to learn whether this is A2A traffic and its binding.

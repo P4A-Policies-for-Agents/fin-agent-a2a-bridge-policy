@@ -12,7 +12,7 @@ pub mod events;
 pub mod push;
 pub mod registry;
 #[cfg(test)]
-mod testutil;
+pub(crate) mod testutil;
 
 pub use events::TaskHeader;
 pub use registry::Store;

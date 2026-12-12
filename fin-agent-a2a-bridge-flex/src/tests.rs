@@ -559,4 +559,62 @@ mod pipeline {
         let r = t.request(rpc("SendStreamingMessage", send_params("m1", None, true)));
         assert_eq!(rpc_error_code(&r), -32004);
     }
+
+    fn webhook_sig(body: &str) -> String {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"whsec-123").expect("key");
+        mac.update(body.as_bytes());
+        mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn webhook_req(body: &str, sig: Option<String>) -> UnitHttpRequest {
+        let mut req = UnitHttpRequest::post().with_path("/fin/webhook").with_body(body.to_string());
+        if let Some(s) = sig {
+            req = req.with_header("x-fin-agent-api-webhook-signature", &s);
+        }
+        req
+    }
+
+    /// Request-phase path on local storage (test-build `open_storage`): covers routing and
+    /// the signature gate, not the remote-storage production composition. The webhook has
+    /// no `A2A-Version` header and no caller identity, yet is accepted; a bad signature is
+    /// 401 and never reaches Fin.
+    #[test]
+    fn webhook_path_bypasses_a2a_version_gate() {
+        let (mut t, calls) = tester(json!({}));
+        let payload = json!({
+            "event_name": "fin_status_updated", "conversation_id": "c1",
+            "status": "complete", "created_at_ms": 5
+        })
+        .to_string();
+        let r = t.request(webhook_req(&payload, Some(webhook_sig(&payload))));
+        assert_eq!(r.status_code(), 200);
+        assert_eq!(body(&r), json!({"ok": true}));
+        assert_eq!(t.request(webhook_req(&payload, None)).status_code(), 401);
+        assert_eq!(t.request(webhook_req(&payload, Some("00".into()))).status_code(), 401);
+        assert!(calls.borrow().is_empty(), "the webhook never calls Fin");
+    }
+
+    /// Request-phase path on local storage: a webhook event lands in the store and moves a
+    /// task started over A2A (end to end through the real route, not the test hook).
+    #[test]
+    fn webhook_event_moves_a_task_end_to_end() {
+        let (mut t, _) = tester(json!({}));
+        let id = start_task(&mut t, "m1");
+        let payload = json!({
+            "event_name": "fin_replied", "conversation_id": id, "status": "complete",
+            "message": {"body": "hello"}, "created_at_ms": 4_000_000_000_000u64
+        })
+        .to_string();
+        assert_eq!(t.request(webhook_req(&payload, Some(webhook_sig(&payload)))).status_code(), 200);
+        let r = t.request(rpc("GetTask", json!({"id": id})));
+        assert_eq!(state_of(&body(&r)["result"]), "TASK_STATE_COMPLETED");
+    }
+
+    #[test]
+    fn oversize_webhook_declared_length_413() {
+        let (mut t, _) = tester(json!({}));
+        let big = "x".repeat(crate::handlers::webhook::MAX_WEBHOOK_BODY_BYTES + 1);
+        assert_eq!(t.request(webhook_req(&big, None)).status_code(), 413);
+    }
 }
