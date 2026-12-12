@@ -271,6 +271,42 @@ mod pipeline {
         assert_eq!(calls.borrow().len(), 1, "a retry must not open a second Fin conversation");
     }
 
+    /// Fin start + reply (conversation mode) and ask (stateless mode) bodies, for `extra`.
+    fn fin_bodies(extra: Value) -> Vec<(String, Value)> {
+        let mut out = Vec::new();
+        let (mut t, calls) = tester(extra.clone());
+        let id = start_task(&mut t, "m1");
+        inject(&mut t, &id, 1_000, status_event(FinStatus::AwaitingUserReply));
+        t.sleep(Duration::from_secs(5));
+        t.request(rpc("SendMessage", send_params("m2", Some(&id), true)));
+        out.extend(calls.borrow().iter().cloned());
+        let mut ask = extra;
+        ask["mode"] = json!("stateless-ask");
+        let (mut t, calls) = tester(ask);
+        start_task(&mut t, "m3");
+        out.extend(calls.borrow().iter().cloned());
+        let paths: Vec<&str> = out.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, ["/fin/start", "/fin/reply", "/fin/ask"]);
+        out
+    }
+
+    #[test]
+    fn unset_response_format_is_omitted_from_request_bodies() {
+        for (path, body) in fin_bodies(json!({})) {
+            assert!(body.get("response_format").is_none(), "{path} sent response_format: {body}");
+        }
+    }
+
+    #[test]
+    fn configured_html_is_sent() {
+        for (path, body) in fin_bodies(json!({"responseFormat": "html"})) {
+            assert_eq!(body["response_format"], "html", "{path}");
+        }
+        for (path, body) in fin_bodies(json!({"responseFormat": "markdown"})) {
+            assert_eq!(body["response_format"], "markdown", "{path}");
+        }
+    }
+
     #[test]
     fn followup_uses_reply_endpoint() {
         let (mut t, calls) = tester(json!({}));

@@ -43,7 +43,9 @@ pub struct Settings {
     pub intercom_version: String,
     pub webhook_secret: String,
     pub webhook_path: String,
-    pub response_format: String,
+    /// `response_format` sent to Fin; `None` omits the field so Fin uses its default
+    /// (markdown and html can be plan-restricted on the Fin side).
+    pub response_format: Option<String>,
     pub mode: Mode,
     pub escalated_state: EscalatedState,
     pub user_id_expr: String,
@@ -136,11 +138,10 @@ impl Settings {
         }
 
         let response_format = match config.response_format.as_deref() {
-            None | Some("markdown") => "markdown",
-            Some("html") => "html",
+            None => None,
+            Some(f @ ("markdown" | "html")) => Some(f.to_string()),
             Some(o) => return Err(format!("unknown responseFormat '{o}' (expected html or markdown)")),
-        }
-        .to_string();
+        };
         let mode = match config.mode.as_deref() {
             None | Some("conversation") => Mode::Conversation,
             Some("stateless-ask") => Mode::StatelessAsk,
@@ -285,6 +286,16 @@ mod tests {
         assert_eq!(s.mode, Mode::Conversation);
         assert_eq!(s.region, "us");
         assert_eq!(s.host, "api.intercom.io");
+        assert_eq!(s.response_format, None, "unset responseFormat leaves Fin's default");
+    }
+
+    #[test]
+    fn response_format_validated() {
+        let fmt = |v: &str| Settings::from_config(&cfg(&format!(r#","responseFormat":"{v}""#))).map(|s| s.response_format);
+        assert_eq!(fmt("html"), Ok(Some("html".to_string())));
+        assert_eq!(fmt("markdown"), Ok(Some("markdown".to_string())));
+        assert!(fmt("text").is_err());
+        assert!(fmt("").is_err());
     }
 
     #[test]

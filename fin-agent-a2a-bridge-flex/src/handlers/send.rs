@@ -152,7 +152,7 @@ async fn follow_up<S: DataStorage>(ctx: &Ctx<'_, S>, task_id: &str, input: &Inpu
         }
     }
     let now = now_ms(ctx);
-    let req = reply_request(task_id, ctx.user, &input.text, now, &ctx.settings.response_format);
+    let req = reply_request(task_id, ctx.user, &input.text, now, ctx.settings.response_format.as_deref());
     call(ctx.client, ctx.fin, ctx.settings, &req).await.map_err(|e| e.to_a2a())?;
     record_user_message(ctx, task_id, input, now).await?;
     Ok(header)
@@ -170,7 +170,7 @@ async fn start<S: DataStorage>(ctx: &Ctx<'_, S>, input: &Input) -> Result<TaskHe
         return Err(A2aError::RateLimited { retry_after_s: Some(guard::retry_after_s(now)) });
     }
     let mode = ctx.settings.mode;
-    let fmt = &ctx.settings.response_format;
+    let fmt = ctx.settings.response_format.as_deref();
     let req = match mode {
         Mode::Conversation => start_request(&minted, ctx.user, &input.text, now, fmt),
         Mode::StatelessAsk => ask_request(&minted, ctx.user, &input.text, now, fmt),

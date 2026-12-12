@@ -52,12 +52,11 @@ spec:
       default: /fin/webhook
     responseFormat:
       title: Response Format
-      description: Format of Fin answers placed in A2A artifacts (html or markdown).
+      description: Format requested for Fin answers (html or markdown). Leave unset to omit the field and use Fin's default; an explicit markdown or html can be refused by Fin on some plans.
       type: string
       enum:
         - html
         - markdown
-      default: markdown
     mode:
       title: Conversation Mode
       description: >

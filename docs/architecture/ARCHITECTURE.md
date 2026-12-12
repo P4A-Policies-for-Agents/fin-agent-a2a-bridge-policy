@@ -151,7 +151,7 @@ below 2.14, unknown region, bad enums, inconsistent timings).
 | `region` (us, eu, au; selects the API host) | `us` |
 | `intercomVersion` (>= 2.14) | `2.18` |
 | `webhookPath` | `/fin/webhook` |
-| `responseFormat` (html, markdown) | `markdown` |
+| `responseFormat` (html, markdown) | unset: `response_format` is omitted from Fin requests and Fin's default applies (an explicit value can be refused as plan-restricted) |
 | `mode` (conversation, stateless-ask) | `conversation` |
 | `escalatedState` (input-required, failed) | `input-required` |
 | `userIdExpr`, `discoveryUserId` | caller header, none |

@@ -71,25 +71,29 @@ fn user_message(text: &str, now_ms: u64) -> Value {
     json!({ "author": "user", "body": text, "timestamp_ms": now_ms })
 }
 
-fn turn(path: &str, conversation_id: &str, user_id: &str, text: &str, now_ms: u64, response_format: &str) -> FinRequest {
-    let body = json!({
+/// `response_format` is sent only when configured: some Fin plans refuse an explicit value
+/// (403 `api_plan_restricted`) while accepting a request that leaves it to Fin's default.
+fn turn(path: &str, conversation_id: &str, user_id: &str, text: &str, now_ms: u64, response_format: Option<&str>) -> FinRequest {
+    let mut body = json!({
         "conversation_id": conversation_id,
         "message": user_message(text, now_ms),
         "user": { "id": user_id },
-        "response_format": response_format,
     });
+    if let (Some(fmt), Some(obj)) = (response_format, body.as_object_mut()) {
+        obj.insert("response_format".to_string(), Value::String(fmt.to_string()));
+    }
     FinRequest { path: path.to_string(), body: body.to_string() }
 }
 
-pub fn start_request(conversation_id: &str, user_id: &str, text: &str, now_ms: u64, response_format: &str) -> FinRequest {
+pub fn start_request(conversation_id: &str, user_id: &str, text: &str, now_ms: u64, response_format: Option<&str>) -> FinRequest {
     turn("/fin/start", conversation_id, user_id, text, now_ms, response_format)
 }
 
-pub fn reply_request(conversation_id: &str, user_id: &str, text: &str, now_ms: u64, response_format: &str) -> FinRequest {
+pub fn reply_request(conversation_id: &str, user_id: &str, text: &str, now_ms: u64, response_format: Option<&str>) -> FinRequest {
     turn("/fin/reply", conversation_id, user_id, text, now_ms, response_format)
 }
 
-pub fn ask_request(conversation_id: &str, user_id: &str, text: &str, now_ms: u64, response_format: &str) -> FinRequest {
+pub fn ask_request(conversation_id: &str, user_id: &str, text: &str, now_ms: u64, response_format: Option<&str>) -> FinRequest {
     turn("/fin/ask", conversation_id, user_id, text, now_ms, response_format)
 }
 
@@ -240,7 +244,7 @@ mod tests {
 
     #[test]
     fn request_builders_set_user_id_and_conversation_id() {
-        let s = start_request("conv-1", "user-9", "hello", 1000, "markdown");
+        let s = start_request("conv-1", "user-9", "hello", 1000, Some("markdown"));
         assert_eq!(s.path, "/fin/start");
         let v = json(&s);
         assert_eq!(v["conversation_id"], "conv-1");
@@ -250,16 +254,17 @@ mod tests {
         assert_eq!(v["message"]["timestamp_ms"], 1000);
         assert_eq!(v["response_format"], "markdown");
 
-        let r = reply_request("conv-1", "user-9", "more", 2000, "html");
+        let r = reply_request("conv-1", "user-9", "more", 2000, Some("html"));
         assert_eq!(r.path, "/fin/reply");
         let v = json(&r);
         assert_eq!(v["conversation_id"], "conv-1");
         assert_eq!(v["user"]["id"], "user-9");
         assert_eq!(v["response_format"], "html");
 
-        let a = ask_request("conv-2", "user-9", "q", 3000, "markdown");
+        let a = ask_request("conv-2", "user-9", "q", 3000, None);
         assert_eq!(a.path, "/fin/ask");
         assert_eq!(json(&a)["conversation_id"], "conv-2");
+        assert!(json(&a).get("response_format").is_none(), "unset format is omitted");
 
         let p = procedure_request("proc 1/x", "conv-1", "user-9", Some("go")).unwrap();
         assert_eq!(p.path, "/fin/procedures/proc%201%2Fx/run");
@@ -279,7 +284,7 @@ mod tests {
 
     #[test]
     fn user_text_is_escaped_not_spliced() {
-        let s = start_request("c", "u", "he said \"hi\"\n</x>", 1, "markdown");
+        let s = start_request("c", "u", "he said \"hi\"\n</x>", 1, None);
         assert_eq!(json(&s)["message"]["body"], "he said \"hi\"\n</x>");
     }
 
