@@ -16,7 +16,8 @@ pub const DEFAULT_POLL_INTERVAL_MS: u64 = 500;
 pub const DEFAULT_CARD_TTL_MS: u64 = 300_000;
 const DEFAULT_USER_ID_EXPR: &str = "attributes.headers['x-user-id']";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Mode {
     Conversation,
     StatelessAsk,
