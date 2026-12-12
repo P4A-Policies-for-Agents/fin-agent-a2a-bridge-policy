@@ -90,6 +90,19 @@ impl<'a, S: DataStorage> Store<'a, S> {
         Ok(())
     }
 
+    /// Re-asserts this replica in the shared registry when it is missing.
+    ///
+    /// `configure` registers once, but a concurrent registration by another replica can
+    /// drop this entry under gossip (CAS is replica-local). Calling this per request costs
+    /// one registry read in the common case and heals a dropped entry on the next request,
+    /// so other replicas' fan-out reads find this replica's keys again.
+    pub async fn ensure_registered(&self) -> Result<(), StoreError> {
+        match self.get_at::<Vec<String>>(REGISTRY_KEY).await? {
+            Some((set, _)) if set.contains(&self.replica_id) => Ok(()),
+            _ => self.register_replica().await,
+        }
+    }
+
     /// Replica ids to fan out over: self first, then the registry contents (de-duped).
     /// An unreadable registry degrades to just this replica.
     pub(super) async fn replicas(&self) -> Vec<String> {
@@ -175,6 +188,24 @@ mod tests {
             b.register_replica().await.unwrap();
             assert_eq!(a.replicas().await, vec!["a".to_string(), "b".to_string()]);
             assert_eq!(b.replicas().await, vec!["b".to_string(), "a".to_string()]);
+        });
+    }
+
+    #[test]
+    fn ensure_registered_heals_a_dropped_entry() {
+        let fake = FakeStorage::default();
+        let a = Store::new(&fake, "a");
+        block_on(async {
+            a.register_replica().await.unwrap();
+            // Another replica's concurrent write dropped "a" from the set.
+            fake.plant(REGISTRY_KEY, "[\"b\"]");
+            a.ensure_registered().await.unwrap();
+            let (set, _) = a.get_at::<Vec<String>>(REGISTRY_KEY).await.unwrap().unwrap();
+            assert_eq!(set, vec!["b".to_string(), "a".to_string()]);
+            // Present: no write.
+            let before = fake.attempts.get();
+            a.ensure_registered().await.unwrap();
+            assert_eq!(fake.attempts.get(), before);
         });
     }
 

@@ -1,8 +1,6 @@
 // Copyright 2026 Salesforce, Inc. All rights reserved.
 //! Task state as a pure fold of the header and all replicas' events.
 
-#![allow(dead_code)] // TODO(Task 7): remove once handlers consume the fold
-
 use serde_json::json;
 
 use crate::a2a::types::{
@@ -119,6 +117,7 @@ pub fn task(header: &TaskHeader, events: &[FinEvent], escalated: EscalatedState)
     }
 }
 
+#[allow(dead_code)] // TODO(Task 9): remove once streaming uses it.
 fn artifact_update(after: &Task, artifact: &Artifact) -> StreamResponse {
     StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
         task_id: after.id.clone(),
@@ -129,6 +128,7 @@ fn artifact_update(after: &Task, artifact: &Artifact) -> StreamResponse {
     })
 }
 
+#[allow(dead_code)] // TODO(Task 9): remove once streaming uses it.
 fn status_update(after: &Task) -> StreamResponse {
     StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
         task_id: after.id.clone(),
@@ -142,6 +142,7 @@ fn status_update(after: &Task) -> StreamResponse {
 /// `before == None`: the initial `Task` (artifacts emptied), one artifact update per artifact,
 /// then a status update. Otherwise: updates for artifacts new in `after`, then one status update
 /// when the state changed or an artifact was emitted. Empty when nothing changed.
+#[allow(dead_code)] // TODO(Task 9): remove once streaming uses it.
 pub fn stream_events(before: Option<&Task>, after: &Task) -> Vec<StreamResponse> {
     let Some(before) = before else {
         let mut initial = after.clone();

@@ -5,8 +5,14 @@ use crate::a2a::error::A2aError;
 use crate::config::Settings;
 use crate::fin::model::FinStatus;
 use pdk::hl::{HttpClient, Service};
+use pdk::logger;
 use serde_json::{json, Value};
 use std::fmt;
+use std::time::Duration;
+
+/// Upper bound on one Fin API call. Fin acknowledges asynchronously, so a slow ack means
+/// Fin is unhealthy; the A2A caller gets an upstream error instead of a hung request.
+pub const FIN_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A request to the Fin Agent API. An empty `body` means `GET`, otherwise `POST`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,9 +31,14 @@ pub struct Ack {
 /// Failure of a Fin call. Never carries the response body, the token or the secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FinError {
+    /// The call did not complete (timeout, connection failure). The text is for logs only.
     Transport(String),
     Http { status: u16, retry_after_s: Option<u32> },
     BadResponse(&'static str),
+    /// A request could not be built from caller-supplied input (e.g. an invalid procedure id).
+    /// Call sites map this to `A2aError::InvalidParams` themselves; see [`FinError::to_a2a`].
+    #[allow(dead_code)] // TODO(Task 12): remove once skills routing uses it.
+    InvalidInput(&'static str),
 }
 
 impl fmt::Display for FinError {
@@ -36,15 +47,22 @@ impl fmt::Display for FinError {
             FinError::Transport(m) => write!(f, "Fin transport error: {m}"),
             FinError::Http { status, .. } => write!(f, "Fin returned HTTP {status}"),
             FinError::BadResponse(m) => write!(f, "Fin response invalid: {m}"),
+            FinError::InvalidInput(m) => write!(f, "invalid Fin request: {m}"),
         }
     }
 }
 
 impl FinError {
+    /// Client-safe A2A error. Transport detail stays in the logs: the client only learns
+    /// the failure class. `InvalidInput` is a caller error that the call site must map to
+    /// `InvalidParams` explicitly; reaching this mapping means a programming error, so it
+    /// surfaces as internal.
     pub fn to_a2a(&self) -> A2aError {
         match self {
             FinError::Http { status, retry_after_s } => map_http_error(*status, *retry_after_s),
-            other => A2aError::Upstream(other.to_string()),
+            FinError::Transport(_) => A2aError::Upstream("Fin is unreachable".to_string()),
+            FinError::BadResponse(_) => A2aError::Upstream("Fin returned an invalid response".to_string()),
+            FinError::InvalidInput(_) => A2aError::Internal("invalid Fin request".to_string()),
         }
     }
 }
@@ -76,10 +94,12 @@ pub fn ask_request(conversation_id: &str, user_id: &str, text: &str, now_ms: u64
 }
 
 /// `message` is optional for procedures; Fin ignores `author` there.
+#[allow(dead_code)] // TODO(Task 12): remove once skills routing uses it.
 pub fn procedure_request(procedure_id: &str, conversation_id: &str, user_id: &str, text: Option<&str>) -> Result<FinRequest, FinError> {
-    // "." / ".." (also as %2E) are dot-segments a normalizing receiver would resolve away.
-    if !procedure_id.is_empty() && procedure_id.bytes().all(|b| b == b'.') {
-        return Err(FinError::BadResponse("invalid procedure id"));
+    // Empty ids would yield `//run`; "." / ".." are dot-segments a normalizing receiver
+    // would resolve away.
+    if procedure_id.bytes().all(|b| b == b'.') {
+        return Err(FinError::InvalidInput("invalid procedure id"));
     }
     let mut body = json!({ "conversation_id": conversation_id, "user": { "id": user_id } });
     if let (Some(t), Some(obj)) = (text, body.as_object_mut()) {
@@ -89,12 +109,14 @@ pub fn procedure_request(procedure_id: &str, conversation_id: &str, user_id: &st
 }
 
 /// Fin accepts exactly one of `conversation_id` or `user` on escalate.
+#[allow(dead_code)] // TODO(Task 12): remove once skills routing uses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscalateTarget<'a> {
     Conversation(&'a str),
     User(&'a str),
 }
 
+#[allow(dead_code)] // TODO(Task 12): remove once skills routing uses it.
 pub fn escalate_request(target: EscalateTarget<'_>, context: Option<&str>) -> FinRequest {
     let mut body = match target {
         EscalateTarget::Conversation(c) => json!({ "conversation_id": c }),
@@ -106,6 +128,7 @@ pub fn escalate_request(target: EscalateTarget<'_>, context: Option<&str>) -> Fi
     FinRequest { path: "/fin/escalate".to_string(), body: body.to_string() }
 }
 
+#[allow(dead_code)] // TODO(Task 12): remove once skills routing uses it.
 pub fn csat_request(conversation_id: &str, rating: &str, remark: Option<&str>) -> FinRequest {
     let mut body = json!({ "conversation_id": conversation_id, "rating": rating });
     if let (Some(r), Some(obj)) = (remark, body.as_object_mut()) {
@@ -114,11 +137,13 @@ pub fn csat_request(conversation_id: &str, rating: &str, remark: Option<&str>) -
     FinRequest { path: "/fin/csat".to_string(), body: body.to_string() }
 }
 
+#[allow(dead_code)] // TODO(Task 11): remove once the agent card uses it.
 pub fn capabilities_request() -> FinRequest {
     FinRequest { path: "/fin/capabilities".to_string(), body: String::new() }
 }
 
 /// Percent-encode one path segment (RFC 3986 unreserved characters pass through).
+#[allow(dead_code)] // TODO(Task 12): remove once skills routing uses it.
 fn encode_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -161,12 +186,15 @@ pub fn parse_retry_after(v: &str) -> Option<u32> {
     v.trim().parse::<u32>().ok()
 }
 
+/// Builds the Fin `Service` from the regional base URL with `pdk::serde::deserialize_service`,
+/// the same constructor the Flex `init` uses to register the cluster.
+pub fn fin_service(settings: &Settings) -> Result<Service, String> {
+    pdk::serde::deserialize_service(Value::String(settings.fin_base_url()))
+        .map_err(|e| format!("invalid Fin service URL: {e}"))
+}
+
 /// Send `req` to Fin with bearer auth. Returns the response body on 2xx.
-pub async fn call(client: &HttpClient, settings: &Settings, req: &FinRequest) -> Result<Vec<u8>, FinError> {
-    let uri = format!("https://{}", settings.host)
-        .parse()
-        .map_err(|_| FinError::Transport("invalid Fin host".to_string()))?;
-    let service = Service::new(&settings.host, uri);
+pub async fn call(client: &HttpClient, service: &Service, settings: &Settings, req: &FinRequest) -> Result<Vec<u8>, FinError> {
     let auth = format!("Bearer {}", settings.access_token);
     let headers = vec![
         ("Authorization", auth.as_str()),
@@ -174,17 +202,26 @@ pub async fn call(client: &HttpClient, settings: &Settings, req: &FinRequest) ->
         ("Content-Type", "application/json"),
         ("Accept", "application/json"),
     ];
-    let builder = client.request(&service).path(&req.path).headers(headers);
+    let builder = client.request(service).path(&req.path).headers(headers).timeout(FIN_CALL_TIMEOUT);
     let pending = if req.body.is_empty() {
         builder.get()
     } else {
         builder.body(req.body.as_bytes()).post()
     };
-    let resp = pending.await.map_err(|e| FinError::Transport(e.to_string()))?;
+    let resp = match pending.await {
+        Ok(r) => r,
+        Err(e) => {
+            // The client error describes the transport failure only; it never holds headers.
+            logger::warn!("[fin-agent-a2a-bridge] Fin call {} failed: {e}", req.path);
+            return Err(FinError::Transport(e.to_string()));
+        }
+    };
     let status = resp.status_code() as u16;
     if (200..300).contains(&status) {
         Ok(resp.body().to_vec())
     } else {
+        // The upstream body is never logged or returned: it may echo request data.
+        logger::warn!("[fin-agent-a2a-bridge] Fin call {} returned HTTP {status}", req.path);
         let retry_after_s = resp.header("retry-after").and_then(|v| parse_retry_after(v));
         Err(FinError::Http { status, retry_after_s })
     }
@@ -298,13 +335,19 @@ mod tests {
     }
 
     #[test]
-    fn procedure_id_of_only_dots_is_rejected() {
-        for id in [".", "..", "..."] {
+    fn procedure_id_empty_or_only_dots_is_rejected() {
+        for id in ["", ".", "..", "..."] {
             let e = procedure_request(id, "c", "u", None).unwrap_err();
-            assert!(matches!(e, FinError::BadResponse(_)));
+            assert!(matches!(e, FinError::InvalidInput(_)));
         }
         assert_eq!(procedure_request("proc_123", "c", "u", None).unwrap().path, "/fin/procedures/proc_123/run");
         assert_eq!(procedure_request("a.b", "c", "u", None).unwrap().path, "/fin/procedures/a.b/run");
+    }
+
+    #[test]
+    fn transport_detail_not_exposed_to_client() {
+        let e = FinError::Transport("connect to 10.0.0.1:443 refused".to_string()).to_a2a();
+        assert_eq!(e, A2aError::Upstream("Fin is unreachable".to_string()));
     }
 
     #[test]

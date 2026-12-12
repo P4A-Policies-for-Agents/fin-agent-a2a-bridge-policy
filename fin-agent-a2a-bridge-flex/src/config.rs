@@ -155,7 +155,6 @@ impl Settings {
         let streaming_mode = match config.streaming_mode.as_deref() {
             None | Some("buffered") => StreamingMode::Buffered,
             Some("relay") => StreamingMode::Relay,
-            Some("buffered") => StreamingMode::Buffered,
             Some(o) => return Err(format!("unknown streamingMode '{o}'")),
         };
 
@@ -211,6 +210,13 @@ impl Settings {
             card_ttl_ms,
             streaming_mode,
         })
+    }
+
+    /// Base URL of the regional Intercom API. Both the Flex `init` (service registration)
+    /// and `configure` (request `Service`) derive the Fin service from this one value, so
+    /// the cluster name they compute from its authority always matches.
+    pub fn fin_base_url(&self) -> String {
+        format!("https://{}", self.host)
     }
 }
 

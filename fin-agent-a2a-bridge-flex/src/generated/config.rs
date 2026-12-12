@@ -36,8 +36,3 @@ pub struct Config {
     #[serde(alias = "webhookSecret")]
     pub webhook_secret: String,
 }
-#[pdk::hl::entrypoint_flex_light]
-fn init(abi: &dyn pdk::flex_abi::api::FlexAbi) -> Result<(), anyhow::Error> {
-    abi.setup()?;
-    Ok(())
-}

@@ -1,0 +1,552 @@
+// Copyright 2026 Salesforce, Inc. All rights reserved.
+//! pdk-unit tests of the request pipeline. Fin is a mocked upstream; nothing leaves the
+//! process.
+
+/// Test-only route that appends a `FinEvent` to the store, standing in for the webhook
+/// ingestion that Task 8 adds. Compiled only under `cfg(test)`.
+pub mod hook {
+    use pdk::data_storage::DataStorage;
+    use pdk::hl::{Flow, Response};
+
+    use crate::fin::model::FinEvent;
+    use crate::store::Store;
+
+    pub const EVENTS_PATH: &str = "/__test/events";
+
+    pub async fn handle<S: DataStorage>(method: &str, path: &str, body: &[u8], store: &Store<'_, S>) -> Option<Flow<()>> {
+        if path != EVENTS_PATH || method != "POST" {
+            return None;
+        }
+        let status = match serde_json::from_slice::<FinEvent>(body) {
+            Ok(ev) => match store.append_event(&ev).await {
+                Ok(_) => 204,
+                Err(_) => 500,
+            },
+            Err(_) => 400,
+        };
+        Some(Flow::Break(Response::new(status)))
+    }
+}
+
+mod pipeline {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    use pdk_unit::{UnitHttpMessage, UnitHttpRequest, UnitHttpResponse, UnitLogLevel, UnitTest, UnitTestBuilder, UnitTestRequest};
+    use serde_json::{json, Value};
+
+    use super::hook::EVENTS_PATH;
+    use crate::fin::model::{EventKind, FinEvent, FinStatus};
+
+    const FIN_HOST: &str = "api.intercom.io";
+    const TOKEN: &str = "tok-secret-123";
+
+    /// Every Fin call the mock saw: (path, JSON body).
+    type Calls = Rc<RefCell<Vec<(String, Value)>>>;
+    type Responder = Rc<dyn Fn(&str, &Value) -> UnitHttpResponse>;
+
+    fn config(extra: Value) -> String {
+        let mut c = json!({
+            "accessToken": TOKEN,
+            "webhookSecret": "whsec-123",
+            "maxBlockMs": 2000,
+            "pollIntervalMs": 500,
+        });
+        if let (Some(base), Some(more)) = (c.as_object_mut(), extra.as_object()) {
+            base.extend(more.clone());
+        }
+        c.to_string()
+    }
+
+    /// Acknowledges like Fin: echoes the request's conversation_id.
+    fn echo_ack(_path: &str, body: &Value) -> UnitHttpResponse {
+        let ack = json!({"conversation_id": body["conversation_id"], "status": "thinking"});
+        UnitHttpResponse::new(200).with_header("content-type", "application/json").with_body(ack.to_string())
+    }
+
+    fn header<'a>(req: &'a UnitHttpRequest, name: &str) -> Option<&'a str> {
+        req.header(name).or_else(|| req.header(&name.to_ascii_lowercase()))
+    }
+
+    fn tester_with(extra: Value, respond: Responder) -> (UnitTest, Calls) {
+        let calls: Calls = Rc::new(RefCell::new(Vec::new()));
+        let seen = calls.clone();
+        let tester = UnitTestBuilder::default()
+            .set_log_level(UnitLogLevel::Disabled)
+            .with_config(config(extra))
+            .with_http_upstream_from_authority(FIN_HOST, move |req: UnitHttpRequest| {
+                // The wire contract Fin expects on every call.
+                assert_eq!(header(&req, "Authorization"), Some(format!("Bearer {TOKEN}").as_str()));
+                assert_eq!(header(&req, "Intercom-Version"), Some("2.18"));
+                let path = req.header(":path").unwrap_or_default().to_string();
+                let body: Value = serde_json::from_slice(req.body()).unwrap_or(Value::Null);
+                if !body.is_null() {
+                    assert!(body["user"]["id"].is_string(), "user.id missing in {body}");
+                }
+                seen.borrow_mut().push((path.clone(), body.clone()));
+                respond(&path, &body)
+            })
+            .with_entrypoint(crate::configure);
+        (tester, calls)
+    }
+
+    fn tester(extra: Value) -> (UnitTest, Calls) {
+        tester_with(extra, Rc::new(echo_ack))
+    }
+
+    fn rpc_as(user: Option<&str>, method: &str, params: Value) -> UnitHttpRequest {
+        let mut req = UnitHttpRequest::post()
+            .with_path("/")
+            .with_header("a2a-version", "1.0")
+            .with_header("content-type", "application/json")
+            .with_body(json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string());
+        if let Some(u) = user {
+            req = req.with_header("x-user-id", u);
+        }
+        req
+    }
+
+    fn rpc(method: &str, params: Value) -> UnitHttpRequest {
+        rpc_as(Some("alice"), method, params)
+    }
+
+    fn send_params(message_id: &str, task_id: Option<&str>, return_immediately: bool) -> Value {
+        let mut message = json!({"messageId": message_id, "role": "ROLE_USER", "parts": [{"text": "Where is my order?"}]});
+        if let Some(t) = task_id {
+            message["taskId"] = json!(t);
+        }
+        json!({"message": message, "configuration": {"returnImmediately": return_immediately}})
+    }
+
+    fn body(r: &UnitHttpResponse) -> Value {
+        serde_json::from_slice(r.body()).unwrap_or_else(|_| panic!("not JSON: {}", String::from_utf8_lossy(r.body())))
+    }
+
+    fn rpc_error_code(r: &UnitHttpResponse) -> i64 {
+        assert_eq!(r.status_code(), 200, "JSON-RPC errors are in-band");
+        body(r)["error"]["code"].as_i64().unwrap_or_else(|| panic!("no error in {}", body(r)))
+    }
+
+    fn state_of(task: &Value) -> &str {
+        task["status"]["state"].as_str().unwrap_or_default()
+    }
+
+    /// Starts a task for `alice` without waiting; returns its id.
+    fn start_task(t: &mut UnitTest, message_id: &str) -> String {
+        start_task_as(t, "alice", message_id)
+    }
+
+    fn start_task_as(t: &mut UnitTest, user: &str, message_id: &str) -> String {
+        let r = t.request(rpc_as(Some(user), "SendMessage", send_params(message_id, None, true)));
+        let b = body(&r);
+        b["result"]["task"]["id"].as_str().unwrap_or_else(|| panic!("no task in {b}")).to_string()
+    }
+
+    fn inject(t: &mut UnitTest, task_id: &str, at_ms: u64, kind: EventKind) {
+        let ev = FinEvent::new(task_id, at_ms, kind);
+        let r = t.request(UnitHttpRequest::post().with_path(EVENTS_PATH).with_body(serde_json::to_string(&ev).unwrap()));
+        assert_eq!(r.status_code(), 204);
+    }
+
+    fn status_event(s: FinStatus) -> EventKind {
+        EventKind::StatusUpdated { status: s, reason: None }
+    }
+
+    /// Drives a request to completion; returns the response and the ticks it needed.
+    fn drive(t: &mut UnitTest, req: UnitHttpRequest) -> (UnitHttpResponse, u32) {
+        let mut pending = t.request_partial(req);
+        let mut ticks = 0;
+        loop {
+            if let Poll::Ready(r) = pending.poll() {
+                return (r, ticks);
+            }
+            assert!(ticks < 1_000, "request never completed");
+            t.tick();
+            ticks += 1;
+        }
+    }
+
+    // pdk-unit 1.11 cannot resume a request-body filter that awaits a timer right after an
+    // outbound call in the same phase: once the call is answered, the harness treats the
+    // still-pending filter as a mid-stream re-park and forwards the request upstream. The
+    // real gateway just waits. So these two tests open the task with `returnImmediately`
+    // (the Fin call), then run the wait loop on a retry of the same SendMessage, which
+    // reuses the task without calling Fin and goes through the same `settle` loop. The
+    // test build also uses local storage for the same reason (see `open_storage`).
+    fn open_then_retry(t: &mut UnitTest) -> (String, UnitTestRequest) {
+        let id = start_task(t, "m1");
+        (id, t.request_partial(rpc("SendMessage", send_params("m1", None, false))))
+    }
+
+    #[test]
+    fn send_message_returns_working_when_budget_exhausted() {
+        let (mut t, calls) = tester(json!({"maxBlockMs": 1000}));
+        let (id, mut pending) = open_then_retry(&mut t);
+        let mut ticks = 0;
+        let r = loop {
+            if let Poll::Ready(r) = pending.poll() {
+                break r;
+            }
+            assert!(ticks < 1_000, "request never completed");
+            t.tick();
+            ticks += 1;
+        };
+        let b = body(&r);
+        let task = &b["result"]["task"];
+        assert_eq!(state_of(task), "TASK_STATE_WORKING");
+        assert_eq!(task["id"], id.as_str());
+        assert_eq!(task["id"], task["contextId"]);
+        assert_eq!(b["id"], 1);
+        assert!(ticks >= 2, "should have waited the 1000 ms budget, ticked {ticks}");
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "/fin/start");
+        assert_eq!(calls[0].1["conversation_id"], id.as_str());
+        assert_eq!(calls[0].1["user"]["id"], "alice");
+        assert_eq!(calls[0].1["message"]["body"], "Where is my order?");
+    }
+
+    #[test]
+    fn send_message_blocks_until_webhook_event_then_completed() {
+        let (mut t, _calls) = tester(json!({"maxBlockMs": 60000}));
+        let (task_id, mut pending) = open_then_retry(&mut t);
+        for _ in 0..3 {
+            assert!(pending.poll().is_pending(), "must block while Fin has not answered");
+            t.tick();
+        }
+        let reply = EventKind::Replied {
+            body: "It ships tomorrow.".into(),
+            format: "markdown".into(),
+            sources: vec![],
+            status: Some(FinStatus::Complete),
+        };
+        inject(&mut t, &task_id, 4_000_000_000_000, reply);
+        let mut ticks = 0;
+        let r = loop {
+            if let Poll::Ready(r) = pending.poll() {
+                break r;
+            }
+            assert!(ticks < 10, "must complete soon after the webhook event");
+            t.tick();
+            ticks += 1;
+        };
+        let b = body(&r);
+        let task = &b["result"]["task"];
+        assert_eq!(state_of(task), "TASK_STATE_COMPLETED");
+        assert_eq!(task["id"], task_id.as_str());
+        assert_eq!(task["artifacts"][0]["parts"][0]["text"], "It ships tomorrow.");
+    }
+
+    #[test]
+    fn return_immediately_skips_wait() {
+        let (mut t, calls) = tester(json!({"maxBlockMs": 60000}));
+        let (r, ticks) = drive(&mut t, rpc("SendMessage", send_params("m1", None, true)));
+        assert!(ticks <= 1, "returnImmediately must not wait, ticked {ticks}");
+        assert_eq!(state_of(&body(&r)["result"]["task"]), "TASK_STATE_WORKING");
+        assert_eq!(calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn retried_send_message_reuses_the_task() {
+        let (mut t, calls) = tester(json!({}));
+        let a = start_task(&mut t, "m1");
+        let b = start_task(&mut t, "m1");
+        assert_eq!(a, b);
+        assert_eq!(calls.borrow().len(), 1, "a retry must not open a second Fin conversation");
+    }
+
+    #[test]
+    fn followup_uses_reply_endpoint() {
+        let (mut t, calls) = tester(json!({}));
+        let id = start_task(&mut t, "m1");
+        inject(&mut t, &id, 1_000, status_event(FinStatus::AwaitingUserReply));
+        let r = t.request(rpc("GetTask", json!({"id": id})));
+        assert_eq!(state_of(&body(&r)["result"]), "TASK_STATE_INPUT_REQUIRED");
+
+        t.sleep(Duration::from_secs(5));
+        let r = t.request(rpc("SendMessage", send_params("m2", Some(&id), true)));
+        let b = body(&r);
+        assert_eq!(b["result"]["task"]["id"], id.as_str());
+        assert_eq!(state_of(&b["result"]["task"]), "TASK_STATE_WORKING");
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].0, "/fin/reply");
+        assert_eq!(calls[1].1["conversation_id"], id.as_str());
+    }
+
+    #[test]
+    fn followup_while_working_is_rejected() {
+        let (mut t, calls) = tester(json!({}));
+        let id = start_task(&mut t, "m1");
+        let r = t.request(rpc("SendMessage", send_params("m2", Some(&id), true)));
+        assert_eq!(rpc_error_code(&r), -32004);
+        assert_eq!(calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn terminal_task_followup_rejected() {
+        let (mut t, calls) = tester(json!({}));
+        let id = start_task(&mut t, "m1");
+        inject(&mut t, &id, 1_000, status_event(FinStatus::Complete));
+        t.sleep(Duration::from_secs(5));
+        let r = t.request(rpc("SendMessage", send_params("m2", Some(&id), true)));
+        assert_eq!(rpc_error_code(&r), -32004);
+        assert_eq!(body(&r)["error"]["data"][0]["metadata"]["detail"], "task is in a terminal state");
+        assert_eq!(calls.borrow().len(), 1, "no Fin call for a terminal task");
+    }
+
+    #[test]
+    fn other_users_task_is_task_not_found() {
+        let (mut t, calls) = tester(json!({}));
+        let id = start_task(&mut t, "m1");
+        for req in [
+            rpc_as(Some("bob"), "GetTask", json!({"id": id})),
+            rpc_as(Some("bob"), "CancelTask", json!({"id": id})),
+            rpc_as(Some("bob"), "SendMessage", send_params("m2", Some(&id), true)),
+            rpc("GetTask", json!({"id": "no-such-task"})),
+        ] {
+            let r = t.request(req);
+            assert_eq!(rpc_error_code(&r), -32001);
+        }
+        assert_eq!(calls.borrow().len(), 1);
+        // Bob's cancel attempt changed nothing.
+        let r = t.request(rpc("GetTask", json!({"id": id})));
+        assert_eq!(state_of(&body(&r)["result"]), "TASK_STATE_WORKING");
+    }
+
+    #[test]
+    fn cancel_marks_canceled_and_is_idempotent() {
+        let (mut t, _) = tester(json!({}));
+        let id = start_task(&mut t, "m1");
+        for _ in 0..2 {
+            let r = t.request(rpc("CancelTask", json!({"id": id})));
+            let b = body(&r);
+            assert_eq!(state_of(&b["result"]), "TASK_STATE_CANCELED", "{b}");
+        }
+        let r = t.request(rpc("GetTask", json!({"id": id})));
+        assert_eq!(state_of(&body(&r)["result"]), "TASK_STATE_CANCELED");
+    }
+
+    #[test]
+    fn completed_task_is_not_cancelable() {
+        let (mut t, _) = tester(json!({}));
+        let id = start_task(&mut t, "m1");
+        inject(&mut t, &id, 1_000, status_event(FinStatus::Complete));
+        let r = t.request(rpc("CancelTask", json!({"id": id})));
+        assert_eq!(rpc_error_code(&r), -32002);
+    }
+
+    #[test]
+    fn missing_identity_rejected_invalid_params() {
+        let (mut t, calls) = tester(json!({}));
+        let r = t.request(rpc_as(None, "SendMessage", send_params("m1", None, true)));
+        assert_eq!(rpc_error_code(&r), -32602);
+        assert_eq!(body(&r)["id"], 1);
+        assert!(calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn conversation_cap_blocks_when_exceeded() {
+        let (mut t, calls) = tester(json!({"maxNewConvPerUserHour": 1}));
+        start_task(&mut t, "m1");
+        let r = t.request(rpc("SendMessage", send_params("m2", None, true)));
+        assert_eq!(rpc_error_code(&r), -32029);
+        // Other users have their own budget.
+        start_task_as(&mut t, "bob", "m3");
+        // HTTP+JSON: native 429 with a Retry-After header.
+        let r = t.request(
+            UnitHttpRequest::post()
+                .with_path("/message:send")
+                .with_header("a2a-version", "1.0")
+                .with_header("x-user-id", "alice")
+                .with_body(send_params("m4", None, true).to_string()),
+        );
+        assert_eq!(r.status_code(), 429);
+        let retry: u32 = r.header("retry-after").expect("retry-after header").parse().unwrap();
+        assert!((1..=3600).contains(&retry));
+        assert_eq!(calls.borrow().len(), 2);
+    }
+
+    fn fin_429(_path: &str, _body: &Value) -> UnitHttpResponse {
+        UnitHttpResponse::new(429).with_header("retry-after", "7").with_body(r#"{"type":"error.list"}"#)
+    }
+
+    #[test]
+    fn fin_429_maps_to_rate_limited_with_retry_after() {
+        let (mut t, _) = tester_with(json!({}), Rc::new(fin_429));
+        let r = t.request(rpc("SendMessage", send_params("m1", None, true)));
+        assert_eq!(rpc_error_code(&r), -32029);
+        assert_eq!(body(&r)["error"]["data"][0]["metadata"]["retryAfterSeconds"], "7");
+        assert_eq!(r.header("retry-after"), Some("7"));
+
+        let r = t.request(
+            UnitHttpRequest::post()
+                .with_path("/message:send")
+                .with_header("a2a-version", "1.0")
+                .with_header("x-user-id", "alice")
+                .with_body(send_params("m2", None, true).to_string()),
+        );
+        assert_eq!(r.status_code(), 429);
+        assert_eq!(r.header("retry-after"), Some("7"));
+        assert_eq!(body(&r)["error"]["status"], "RESOURCE_EXHAUSTED");
+    }
+
+    fn fin_status(status: u32) -> Responder {
+        Rc::new(move |_p: &str, _b: &Value| {
+            UnitHttpResponse::new(status).with_body(format!(r#"{{"leaked-body":"{TOKEN}"}}"#))
+        })
+    }
+
+    #[test]
+    fn fin_errors_map_without_leaking_upstream_detail() {
+        for (status, code) in [(401, -32603), (403, -32603), (404, -32001), (500, -32603)] {
+            let (mut t, _) = tester_with(json!({}), fin_status(status));
+            let r = t.request(rpc("SendMessage", send_params("m1", None, true)));
+            assert_eq!(rpc_error_code(&r), code, "Fin {status}");
+            let text = String::from_utf8_lossy(r.body()).to_string();
+            assert!(!text.contains("leaked-body") && !text.contains(TOKEN), "Fin {status} leaked: {text}");
+        }
+        let (mut t, _) = tester_with(json!({}), fin_status(401));
+        let r = t.request(rpc("SendMessage", send_params("m1", None, true)));
+        assert_eq!(body(&r)["error"]["data"][0]["reason"], "UPSTREAM_AUTH_FAILED");
+    }
+
+    fn ack_without_id(_path: &str, _body: &Value) -> UnitHttpResponse {
+        UnitHttpResponse::new(200).with_body(r#"{"status":"thinking"}"#)
+    }
+
+    #[test]
+    fn ack_without_conversation_id_uses_minted_id() {
+        let (mut t, calls) = tester_with(json!({}), Rc::new(ack_without_id));
+        let id = start_task(&mut t, "m1");
+        assert_eq!(calls.borrow()[0].1["conversation_id"], id.as_str());
+        let r = t.request(rpc("GetTask", json!({"id": id})));
+        assert_eq!(state_of(&body(&r)["result"]), "TASK_STATE_WORKING");
+    }
+
+    #[test]
+    fn list_tasks_scoped_to_caller() {
+        let (mut t, _) = tester(json!({}));
+        let a1 = start_task(&mut t, "m1");
+        t.sleep(Duration::from_secs(1));
+        let a2 = start_task(&mut t, "m2");
+        let bob = start_task_as(&mut t, "bob", "m1");
+        assert_ne!(a1, bob);
+
+        let r = t.request(rpc("ListTasks", json!({})));
+        let b = body(&r);
+        let ids: Vec<&str> = b["result"]["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec![a2.as_str(), a1.as_str()], "caller's tasks, most recent first");
+        assert_eq!(b["result"]["totalSize"], 2);
+        assert_eq!(b["result"]["nextPageToken"], "");
+
+        let r = t.request(rpc("ListTasks", json!({"pageSize": 1})));
+        let b = body(&r);
+        assert_eq!(b["result"]["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(b["result"]["nextPageToken"], "1");
+        let r = t.request(rpc("ListTasks", json!({"pageSize": 1, "pageToken": "1"})));
+        assert_eq!(body(&r)["result"]["tasks"][0]["id"], a1.as_str());
+
+        // HTTP+JSON: GET /tasks with query filters.
+        let r = t.request(
+            UnitHttpRequest::get()
+                .with_path(format!("/tasks?contextId={a1}&status=TASK_STATE_WORKING"))
+                .with_header("a2a-version", "1.0")
+                .with_header("x-user-id", "alice"),
+        );
+        assert_eq!(r.status_code(), 200);
+        let b = body(&r);
+        assert_eq!(b["totalSize"], 1);
+        assert_eq!(b["tasks"][0]["id"], a1.as_str());
+
+        let r = t.request(rpc("ListTasks", json!({"pageSize": 0})));
+        assert_eq!(rpc_error_code(&r), -32602);
+    }
+
+    #[test]
+    fn rest_get_task_returns_the_task() {
+        let (mut t, _) = tester(json!({}));
+        let id = start_task(&mut t, "m1");
+        let get = |user: &str| {
+            UnitHttpRequest::get()
+                .with_path(format!("/tasks/{id}?historyLength=0"))
+                .with_header("a2a-version", "1.0")
+                .with_header("x-user-id", user)
+        };
+        let r = t.request(get("alice"));
+        assert_eq!(r.status_code(), 200);
+        let b = body(&r);
+        assert_eq!(b["id"], id.as_str());
+        assert!(b.get("history").is_none(), "historyLength=0 drops history");
+        assert_eq!(t.request(get("bob")).status_code(), 404);
+    }
+
+    #[test]
+    fn oversize_a2a_body_rejected_before_parse() {
+        let (mut t, calls) = tester(json!({}));
+        let big = vec![b'x'; crate::guard::MAX_A2A_BODY_BYTES + 1];
+        let r = t.request(
+            UnitHttpRequest::post()
+                .with_path("/")
+                .with_header("a2a-version", "1.0")
+                .with_header("x-user-id", "alice")
+                .with_body(big),
+        );
+        assert_eq!(rpc_error_code(&r), -32600);
+        assert_eq!(body(&r)["error"]["data"][0]["reason"], "PAYLOAD_TOO_LARGE");
+        assert!(calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn empty_body_is_parse_error() {
+        let (mut t, _) = tester(json!({}));
+        let r = t.request(
+            UnitHttpRequest::post().with_path("/").with_header("a2a-version", "1.0").with_header("x-user-id", "alice"),
+        );
+        assert_eq!(rpc_error_code(&r), -32700);
+    }
+
+    #[test]
+    fn legacy_method_gated_by_version() {
+        let (mut t, _) = tester(json!({}));
+        let legacy = json!({"jsonrpc": "2.0", "id": 42, "method": "message/send", "params": {}}).to_string();
+        let r = t.request(UnitHttpRequest::post().with_path("/").with_header("x-user-id", "alice").with_body(legacy.clone()));
+        assert_eq!(rpc_error_code(&r), -32009);
+        assert_eq!(body(&r)["id"], 42);
+        let r = t.request(
+            UnitHttpRequest::post()
+                .with_path("/")
+                .with_header("a2a-version", "1.0")
+                .with_header("x-user-id", "alice")
+                .with_body(legacy),
+        );
+        assert_eq!(rpc_error_code(&r), -32601);
+        assert_eq!(body(&r)["id"], 42);
+    }
+
+    #[test]
+    fn version_required_for_v1_methods() {
+        let (mut t, calls) = tester(json!({}));
+        let req = UnitHttpRequest::post()
+            .with_path("/")
+            .with_header("x-user-id", "alice")
+            .with_body(json!({"jsonrpc": "2.0", "id": 3, "method": "GetTask", "params": {"id": "x"}}).to_string());
+        let r = t.request(req);
+        assert_eq!(rpc_error_code(&r), -32009);
+        // The query-parameter form is accepted too.
+        let r = t.request(
+            UnitHttpRequest::get().with_path("/tasks/x?A2A-Version=1.0").with_header("x-user-id", "alice"),
+        );
+        assert_eq!(r.status_code(), 404);
+        assert!(calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn unimplemented_operations_are_unsupported() {
+        let (mut t, _) = tester(json!({}));
+        let r = t.request(rpc("SendStreamingMessage", send_params("m1", None, true)));
+        assert_eq!(rpc_error_code(&r), -32004);
+    }
+}

@@ -229,15 +229,49 @@ fn classify_rest(verb: &str, segs: &[&str], query: &str, body: &[u8]) -> Classif
     })
 }
 
-/// Query string to a flat JSON object of strings (no percent-decoding of values beyond `+`
-/// is attempted; A2A list params are plain tokens).
+/// Query string to a flat JSON object of strings. Keys and values are percent-decoded
+/// (`%XX`, with `+` as a space per form encoding); invalid escapes are kept literally and
+/// invalid UTF-8 is replaced.
 fn query_params(query: &str) -> Value {
     let mut m = Map::new();
     for kv in query.split('&').filter(|s| !s.is_empty()) {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-        m.insert(k.to_owned(), Value::String(v.to_owned()));
+        m.insert(percent_decode(k), Value::String(percent_decode(v)));
     }
     Value::Object(m)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                match (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    (Some(h), Some(l)) => {
+                        out.push(h << 4 | l);
+                        i += 3;
+                        continue;
+                    }
+                    _ => out.push(b'%'),
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -370,6 +404,15 @@ mod tests {
         assert_eq!(c.op, Op::ListTasks);
         assert_eq!(c.params["pageSize"], "5");
         assert_eq!(c.params["contextId"], "c1");
+    }
+
+    #[test]
+    fn query_values_are_percent_decoded() {
+        let c = rest("GET", "/a2a/tasks?contextId=a%2Fb%3Ac&status=TASK_STATE_WORKING&x=a+b&bad=%zz%4", b"");
+        assert_eq!(c.params["contextId"], "a/b:c");
+        assert_eq!(c.params["status"], "TASK_STATE_WORKING");
+        assert_eq!(c.params["x"], "a b");
+        assert_eq!(c.params["bad"], "%zz%4");
     }
 
     #[test]

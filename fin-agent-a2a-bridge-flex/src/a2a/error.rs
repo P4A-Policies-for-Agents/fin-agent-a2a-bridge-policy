@@ -24,6 +24,8 @@ pub enum A2aError {
     ParseError,
     /// Bad JSON-RPC envelope (-32600).
     InvalidRequest(String),
+    /// Request body over the A2A size cap; rejected before parsing (-32600, HTTP 413).
+    PayloadTooLarge,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,6 +62,7 @@ fn shape(e: &A2aError) -> Shape {
         A2aError::Internal(d) => Shape { detail: Some(d.clone()), ..s(-32603, 500, "INTERNAL", "INTERNAL", "Internal error") },
         A2aError::ParseError => s(-32700, 400, "INVALID_ARGUMENT", "PARSE_ERROR", "Parse error"),
         A2aError::InvalidRequest(d) => Shape { detail: Some(d.clone()), ..s(-32600, 400, "INVALID_ARGUMENT", "INVALID_REQUEST", "Invalid request") },
+        A2aError::PayloadTooLarge => s(-32600, 413, "INVALID_ARGUMENT", "PAYLOAD_TOO_LARGE", "Request body too large"),
     }
 }
 
@@ -181,6 +184,7 @@ mod tests {
             (A2aError::Upstream("x".into()), -32603, 502, "UPSTREAM_ERROR"),
             (A2aError::UpstreamAuth, -32603, 502, "UPSTREAM_AUTH_FAILED"),
             (A2aError::RateLimited { retry_after_s: Some(3) }, -32029, 429, "RESOURCE_EXHAUSTED"),
+            (A2aError::PayloadTooLarge, -32600, 413, "PAYLOAD_TOO_LARGE"),
         ];
         for (e, code, status, reason) in cases {
             let b = body(&render(&e, Binding::JsonRpc, None));

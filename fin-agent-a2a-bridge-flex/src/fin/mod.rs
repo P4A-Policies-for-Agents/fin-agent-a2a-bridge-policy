@@ -2,4 +2,6 @@
 //! Intercom Fin wire layer: models, client builders, webhook verification.
 pub mod client;
 pub mod model;
+// TODO(Task 8): remove once the webhook handler uses it.
+#[allow(dead_code)]
 pub mod webhook;

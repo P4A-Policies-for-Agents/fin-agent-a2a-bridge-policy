@@ -5,16 +5,14 @@
 //! self-describing, so `serde_json::Value` and internally tagged enums cannot round-trip
 //! through it directly, while a JSON string always can.
 
-// TODO(Task 7): remove once the pipeline consumes the store.
-#![allow(dead_code)]
-
+pub mod counters;
 pub mod events;
+// TODO(Task 10): remove once the push handler consumes the push store.
+#[allow(dead_code)]
 pub mod push;
 pub mod registry;
 #[cfg(test)]
 mod testutil;
 
-#[allow(unused_imports)]
 pub use events::TaskHeader;
-#[allow(unused_imports)]
-pub use registry::{Store, StoreError};
+pub use registry::Store;

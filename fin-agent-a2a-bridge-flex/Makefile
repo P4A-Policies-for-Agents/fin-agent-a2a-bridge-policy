@@ -41,6 +41,8 @@ build-asset-files:  ## Builds the definition locally and generates src/generated
 	@$(MAKE) -C $(DEFINITION_DIR) build
 	@cargo anypoint config-gen -m $(DEFINITION_DIR)/target/definition-dev/gcl.yaml -o src/generated/config.rs
 	@rustfmt --edition 2021 src/generated/config.rs 2>/dev/null || true
+	@# src/lib.rs defines the Flex init (it registers the Intercom service); drop the generated one.
+	@sh scripts/strip-generated-init.sh src/generated/config.rs
 	@rm -rf $(DEFINITION_STAGE) && mkdir -p $(DEFINITION_STAGE)
 	@cp $(DEFINITION_DIR)/target/definition/* $(DEFINITION_DIR)/target/asset/definition.zip $(DEFINITION_STAGE)/
 

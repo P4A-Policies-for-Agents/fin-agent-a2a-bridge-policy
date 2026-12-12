@@ -54,15 +54,14 @@ impl<S: DataStorage> Store<'_, S> {
         out
     }
 
-    /// Writes the header with `Absent`: `Ok(true)` if written, `Ok(false)` if it already
-    /// existed on this replica. Also indexes the task under its user (idempotent).
+    /// Indexes the task under its user (idempotent), then writes the header with `Absent`:
+    /// `Ok(true)` if written, `Ok(false)` if it already existed on this replica.
+    ///
+    /// Index first: if the header write fails after the index write, a retry re-runs both
+    /// safely (the index is a set, the header is `Absent`). The reverse order could leave a
+    /// header that no `ListTasks` ever finds. An index entry without a header is harmless:
+    /// readers skip ids whose header they cannot load.
     pub async fn put_header(&self, header: &TaskHeader) -> Result<bool, StoreError> {
-        let key = self.own_key(&format!("task:{}", header.task_id));
-        let written = match self.put(&key, &StoreMode::Absent, header).await {
-            Ok(()) => true,
-            Err(StoreError::CasConflict) => false,
-            Err(e) => return Err(e),
-        };
         let ukey = self.own_key(&format!("user:{}", header.user_id));
         self.modify::<Vec<String>, _>(&ukey, |ids| {
             if ids.contains(&header.task_id) {
@@ -73,7 +72,12 @@ impl<S: DataStorage> Store<'_, S> {
             }
         })
         .await?;
-        Ok(written)
+        let key = self.own_key(&format!("task:{}", header.task_id));
+        match self.put(&key, &StoreMode::Absent, header).await {
+            Ok(()) => Ok(true),
+            Err(StoreError::CasConflict) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// First header found for `task_id`, own replica first. Failures are treated as absent.
