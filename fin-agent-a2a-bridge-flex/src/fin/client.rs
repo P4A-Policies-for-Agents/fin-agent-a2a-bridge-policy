@@ -141,13 +141,14 @@ pub fn csat_request(conversation_id: &str, rating: &str, remark: Option<&str>) -
     FinRequest { path: "/fin/csat".to_string(), body: body.to_string() }
 }
 
-/// `GET /fin/capabilities` for one Fin user. UNVERIFIED against live Fin: the user id is
-/// sent as a `user_id` query parameter (a `GET` carries no body here).
+/// `POST /fin/capabilities` with `{"user":{"id":...}}` (live-verified on API 2.18: a `GET`
+/// is a 404 and an empty body is a 422 "User can't be nil").
 pub fn capabilities_request(user_id: &str) -> FinRequest {
-    FinRequest { path: format!("/fin/capabilities?user_id={}", encode_segment(user_id)), body: String::new() }
+    FinRequest { path: "/fin/capabilities".to_string(), body: json!({ "user": { "id": user_id } }).to_string() }
 }
 
-/// Percent-encode one path segment or query value (RFC 3986 unreserved characters pass through).
+#[allow(dead_code)] // TODO(Task 12): remove once skills routing uses it.
+/// Percent-encode one path segment (RFC 3986 unreserved characters pass through).
 fn encode_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -305,10 +306,10 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_request_has_no_body() {
-        let c = capabilities_request("user 9&x");
-        assert_eq!(c.path, "/fin/capabilities?user_id=user%209%26x");
-        assert!(c.body.is_empty());
+    fn capabilities_request_posts_the_user_id() {
+        let c = capabilities_request("user 9\"x");
+        assert_eq!(c.path, "/fin/capabilities");
+        assert_eq!(json(&c), json!({"user": {"id": "user 9\"x"}}));
     }
 
     #[test]

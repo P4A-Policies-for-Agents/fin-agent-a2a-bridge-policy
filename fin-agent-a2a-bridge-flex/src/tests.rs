@@ -887,24 +887,29 @@ mod pipeline {
 
     /// Number of `/fin/capabilities` calls Fin has seen.
     fn capabilities_calls(calls: &Calls) -> usize {
-        calls.borrow().iter().filter(|(p, _)| p.starts_with("/fin/capabilities")).count()
+        calls.borrow().iter().filter(|(p, _)| p == "/fin/capabilities").count()
     }
 
-    /// The `user_id` query parameter of the n-th capabilities call.
+    /// The `user.id` in the body of the n-th capabilities call.
     fn capabilities_user(calls: &Calls, n: usize) -> Option<String> {
         let calls = calls.borrow();
-        let (path, _) = calls.iter().filter(|(p, _)| p.starts_with("/fin/capabilities")).nth(n)?;
-        path.split_once("user_id=").map(|(_, u)| u.split('&').next().unwrap_or_default().to_string())
+        let (_, body) = calls.iter().filter(|(p, _)| p == "/fin/capabilities").nth(n)?;
+        body["user"]["id"].as_str().map(str::to_owned)
     }
 
+    /// The live-probed response (reply, ask, escalate) plus synthetic procedure entries.
     fn procedures_json(items: &[(&str, &str, &str)]) -> String {
-        let list: Vec<Value> = items.iter().map(|(id, name, desc)| json!({"id": id, "name": name, "description": desc})).collect();
-        json!({"procedures": list}).to_string()
+        let fixed = |name: &str| json!({"name": name, "description": name, "endpoint": format!("/fin/{name}"), "method": "POST", "inputSchema": {}});
+        let mut list = vec![fixed("reply"), fixed("ask"), fixed("escalate")];
+        list.extend(items.iter().map(|(id, name, desc)| {
+            json!({"name": name, "description": desc, "endpoint": format!("/fin/procedures/{id}/run"), "method": "POST", "inputSchema": {}})
+        }));
+        json!({"version": "2.18", "capabilities": list}).to_string()
     }
 
     fn capabilities_responder(payload: String) -> Responder {
         Rc::new(move |path: &str, _body: &Value| {
-            assert!(path.starts_with("/fin/capabilities"), "unexpected Fin call {path}");
+            assert_eq!(path, "/fin/capabilities", "unexpected Fin call");
             UnitHttpResponse::new(200).with_header("content-type", "application/json").with_body(payload.clone())
         })
     }

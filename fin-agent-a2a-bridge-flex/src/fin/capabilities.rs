@@ -1,9 +1,10 @@
 // Copyright 2026 Salesforce, Inc. All rights reserved.
 //! `/fin/capabilities` parsing and sanitization for the Agent Card.
 //!
-//! The response shape is NOT verified against live Fin: the parser is tolerant (a top-level
-//! array, or an object with a `procedures` array, each entry `{id, name, description}`) and
-//! never trusts a field. Procedure names and descriptions are untrusted text: they are kept
+//! Live-verified (API 2.18): `POST /fin/capabilities` with `{"user":{"id":...}}` returns
+//! `{"version", "capabilities": [{name, description, endpoint, method, inputSchema}]}`. The
+//! probed workspace listed only `reply`, `ask` and `escalate`; the shape of procedure
+//! entries is UNVERIFIED, so the parser is tolerant and never trusts a field. Procedure names and descriptions are untrusted text: they are kept
 //! (or put) inside an `<untrusted-content>` wrapper, length-capped, and a smuggled closing
 //! tag is neutralized so the wrapper cannot be ended early.
 
@@ -83,39 +84,40 @@ fn neutralize_close(inner: &str) -> String {
     out
 }
 
-/// Parses a `/fin/capabilities` body into at most [`MAX_PROCEDURES`] sanitized procedures.
-/// Entries with a missing or unsafe id are skipped. A body that is not JSON, or is neither
-/// an array nor an object, is a bad response; an object without procedures yields none.
+/// Procedure id from a capability `endpoint` of the form `/fin/procedures/{id}/run`.
+fn procedure_id(endpoint: &str) -> Option<&str> {
+    let path = endpoint.split(['?', '#']).next().unwrap_or_default();
+    let id = path.strip_prefix("/fin/procedures/")?.strip_suffix("/run")?;
+    is_safe_id(id).then_some(id)
+}
+
+/// Parses a `POST /fin/capabilities` body (`{"version", "capabilities": [{name, description,
+/// endpoint, method, inputSchema}]}`) into at most [`MAX_PROCEDURES`] sanitized procedures.
+///
+/// An entry is a procedure when its `endpoint` is `/fin/procedures/{id}/run`; the id comes
+/// from the endpoint and must be safe (others are skipped), name and description from the
+/// entry. `reply`, `ask`, `escalate` and every other entry are ignored. The procedure entry
+/// shape is UNVERIFIED (the probed workspace listed only reply, ask and escalate), so any
+/// other shape yields zero procedures, never an error. Only a body that is not JSON is bad.
 pub fn parse_procedures(bytes: &[u8]) -> Result<Vec<Procedure>, FinError> {
     let v: Value = serde_json::from_slice(bytes).map_err(|_| FinError::BadResponse("not JSON"))?;
-    let empty = Vec::new();
-    let list = match &v {
-        Value::Array(a) => a,
-        Value::Object(o) => match o.get("procedures").or_else(|| o.get("data")) {
-            Some(Value::Array(a)) => a,
-            Some(Value::Null) | None => &empty,
-            Some(_) => return Err(FinError::BadResponse("procedures is not a list")),
-        },
-        _ => return Err(FinError::BadResponse("unexpected shape")),
+    let Some(list) = v.get("capabilities").and_then(Value::as_array) else {
+        return Ok(Vec::new());
     };
     let mut out: Vec<Procedure> = Vec::new();
     for item in list {
         if out.len() >= MAX_PROCEDURES {
             break;
         }
-        let id = match item.get("id") {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Number(n)) => n.to_string(),
-            _ => continue,
-        };
-        if !is_safe_id(&id) || out.iter().any(|p| p.id == id) {
+        let Some(id) = item.get("endpoint").and_then(Value::as_str).and_then(procedure_id) else { continue };
+        if out.iter().any(|p| p.id == id) {
             continue;
         }
         let text = |k: &str| item.get(k).and_then(Value::as_str).unwrap_or_default();
         out.push(Procedure {
             name: wrap_untrusted(text("name"), MAX_NAME_CHARS),
             description: wrap_untrusted(text("description"), MAX_DESCRIPTION_CHARS),
-            id,
+            id: id.to_string(),
         });
     }
     Ok(out)
@@ -155,38 +157,57 @@ mod tests {
         assert_eq!(out.chars().count(), OPEN_TAG.len() + 500 + 3 + CLOSE_TAG.len());
     }
 
+    /// The real (probed) response of a workspace with no procedures.
+    const REAL: &str = r#"{"version":"2.18","capabilities":[
+        {"name":"reply","description":"Reply","endpoint":"/fin/reply","method":"POST","inputSchema":{}},
+        {"name":"ask","description":"Ask","endpoint":"/fin/ask","method":"POST","inputSchema":{}},
+        {"name":"escalate","description":"Escalate","endpoint":"/fin/escalate","method":"POST","inputSchema":{}}]}"#;
+
+    fn entry(id: &str) -> Value {
+        json!({"name": "n", "description": "d", "endpoint": format!("/fin/procedures/{id}/run"), "method": "POST", "inputSchema": {}})
+    }
+
     #[test]
-    fn procedure_ids_sanitized_and_capped() {
-        let mut items: Vec<Value> = vec![
-            json!({"id": "ok_1-A", "name": "n", "description": "d"}),
-            json!({"id": "has space"}),
-            json!({"id": "a/b"}),
-            json!({"id": "../x"}),
-            json!({"id": ""}),
-            json!({"id": "ok_1-A"}),
-            json!({"id": 42, "name": "num"}),
-            json!({"id": "x".repeat(MAX_ID_LEN + 1)}),
-            json!({"name": "no id"}),
-            json!("bare string"),
-        ];
-        items.extend((0..80).map(|i| json!({"id": format!("p{i}")})));
-        let procs = parse_procedures(json!({"procedures": items}).to_string().as_bytes()).unwrap();
-        assert_eq!(procs.len(), MAX_PROCEDURES);
-        assert_eq!(procs[0].id, "ok_1-A");
-        assert_eq!(procs[1].id, "42");
-        assert_eq!(procs[2].id, "p0", "unsafe, empty, duplicate and over-long ids are skipped");
-        assert!(procs.iter().all(|p| is_safe_id(&p.id)));
+    fn real_response_has_no_procedures_and_synthetic_one_is_found() {
+        assert!(parse_procedures(REAL.as_bytes()).unwrap().is_empty());
+        let mut v: Value = serde_json::from_str(REAL).unwrap();
+        v["capabilities"].as_array_mut().unwrap().push(entry("abc123"));
+        let procs = parse_procedures(v.to_string().as_bytes()).unwrap();
+        assert_eq!(procs.len(), 1);
+        assert_eq!(procs[0].id, "abc123");
         assert_eq!(procs[0].name, "<untrusted-content>n</untrusted-content>");
     }
 
     #[test]
-    fn parse_is_tolerant_but_rejects_garbage() {
-        assert_eq!(parse_procedures(br#"[{"id":"a"}]"#).unwrap().len(), 1);
-        assert_eq!(parse_procedures(br#"{"data":[{"id":"a"}]}"#).unwrap().len(), 1);
-        assert!(parse_procedures(br#"{"other":1}"#).unwrap().is_empty());
-        assert!(parse_procedures(br#"{"procedures":null}"#).unwrap().is_empty());
-        for bad in [&b"nope"[..], b"", b"3", b"\"x\"", br#"{"procedures":"x"}"#] {
-            assert!(parse_procedures(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+    fn procedure_ids_sanitized_and_capped() {
+        let mut items: Vec<Value> = vec![
+            entry("ok_1-A"),
+            entry("has%20space"),
+            entry("a/b"),
+            entry(".."),
+            entry(""),
+            entry("ok_1-A"),
+            entry(&"x".repeat(MAX_ID_LEN + 1)),
+            json!({"name": "no endpoint"}),
+            json!({"endpoint": "/fin/procedures/zz/other"}),
+            json!({"endpoint": 5}),
+            json!("bare string"),
+        ];
+        items.extend((0..80).map(|i| entry(&format!("p{i}"))));
+        let procs = parse_procedures(json!({"capabilities": items}).to_string().as_bytes()).unwrap();
+        assert_eq!(procs.len(), MAX_PROCEDURES);
+        assert_eq!(procs[0].id, "ok_1-A");
+        assert_eq!(procs[1].id, "p0", "unsafe, empty, duplicate and over-long ids are skipped");
+        assert!(procs.iter().all(|p| is_safe_id(&p.id)));
+    }
+
+    #[test]
+    fn unknown_shapes_yield_zero_procedures_and_garbage_is_an_error() {
+        for ok in [&br#"{"other":1}"#[..], br#"{"capabilities":null}"#, br#"{"capabilities":"x"}"#, br#"[{"endpoint":"/fin/procedures/a/run"}]"#, b"3", b"\"x\"", b"null"] {
+            assert!(parse_procedures(ok).unwrap().is_empty(), "{}", String::from_utf8_lossy(ok));
+        }
+        for bad in [&b"nope"[..], b""] {
+            assert!(parse_procedures(bad).is_err());
         }
         // The error never echoes the body.
         let e = parse_procedures(b"SECRET").unwrap_err();

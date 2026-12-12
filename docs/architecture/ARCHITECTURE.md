@@ -111,9 +111,14 @@ and follows the normal version and identity rules.
 - **Extended card:** the public card with skills fetched for the caller's own user id. Not
   cached (it is per user), so each call costs one Fin call; a failure falls back to the static
   skills.
-- **Unverified:** the `/fin/capabilities` request (`?user_id=` query parameter) and response
-  shape (a `procedures` array of `{id, name, description}`) are not verified against live Fin;
-  the parser is tolerant.
+- **Fin capabilities call (live-verified on API 2.18):** `POST /fin/capabilities` with
+  `{"user":{"id":...}}`; a `GET` is a 404 and an empty body a 422. The response is
+  `{"version", "capabilities": [{name, description, endpoint, method, inputSchema}]}`. An
+  entry is a procedure when its `endpoint` is `/fin/procedures/{id}/run` (id from the endpoint,
+  name and description from the entry); `reply`, `ask`, `escalate` and anything else are
+  ignored. **Unverified:** the probed workspace listed no procedures, so the procedure entry
+  shape is an assumption; unknown shapes yield zero procedures, never an error. The PDK HTTP
+  client offers no response-size cap, so the response is read whole.
 
 ## Push notifications
 
