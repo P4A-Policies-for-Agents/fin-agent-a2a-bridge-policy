@@ -44,7 +44,7 @@ project: `fin-agent-a2a-bridge-definition` (schema) and `fin-agent-a2a-bridge-fl
 | blocking vs `returnImmediately` | blocking waits up to `maxBlockMs`, then returns the current task |
 | `SendStreamingMessage`, `SubscribeToTask` | relay or buffered SSE per `streamingMode`; `SubscribeToTask` on a terminal task is unsupported |
 | `GetTask`, `ListTasks`, `CancelTask` | fold stored events; cancel is a local `CANCELED` marker (Fin has no cancel API) |
-| `*TaskPushNotificationConfig` | per-replica push-config records |
+| `*TaskPushNotificationConfig` | Create/Get/List/Delete on per-replica push-config records; see [Push notifications](#push-notifications) |
 | `GetExtendedAgentCard` | `/fin/capabilities` for the caller's user id |
 
 Status map: `thinking|replying` to `TASK_STATE_WORKING`; `awaiting_user_reply` to
@@ -71,9 +71,61 @@ Verifies `X-Fin-Agent-API-Webhook-Signature` as HMAC-SHA256 of the raw body with
 constant-time compare (bare hex and `sha256=`-prefixed accepted); rejects missing or
 invalid signatures with 401 and enforces a body-size cap. Parses `fin_replied` /
 `fin_status_updated` tolerantly across Intercom versions 2.15 and 2.16+, records
-`csat_requested` without mapping it, appends the event, then fans out push
-notifications. Push targets are SSRF-guarded: https only, optional `pushAllowedHosts`,
-no private or loopback addresses. Responds 200 quickly.
+`csat_requested` without mapping it, appends the event, writes the per-event `seen`
+marker, and (only when the marker is new) sends push notifications before replying.
+If the marker write fails the handler answers 500 so Fin redelivers; the retry is
+idempotent because the append dedupes on the event id, and its marker write triggers the
+pushes. Push outcomes never change the reply to Fin.
+
+## Push notifications
+
+**PDK finding: no request-time service registration.** PDK 1.11 registers outbound
+services only in the Flex `init` entrypoint (`FlexAbi::service_create`); the policy cannot
+register a cluster for a host it first sees in a request. So:
+
+- every `pushAllowedHosts` entry is registered as a gateway service in `init` (and built
+  identically in `configure`, so cluster names match);
+- `CreateTaskPushNotificationConfig` refuses (InvalidParams) any URL whose host is not on
+  that list. **An empty `pushAllowedHosts` disables push notifications**: Create rejects
+  every URL. The agent card keeps `capabilities.pushNotifications: true` and must state
+  that push targets are limited to operator-approved hosts (the card is not served yet).
+
+Methods (both bindings): Create, Get, List, Delete. Configs follow task ownership (another
+user's task, an unknown task, or an unknown config id is `TaskNotFound`). At most 5 live
+configs per task; a Create with an existing id replaces it. Delete writes a tombstone and
+is idempotent. `authentication.scheme` must be `Bearer`.
+
+**Secrets are write-only.** `token` and `authentication.credentials` are stored (for
+delivery) but never returned: Get, List and the Create response omit them and keep only
+`authentication.scheme`, which tells the client credentials are set.
+
+**Delivery.** For each event first seen on this replica, every live config of the task
+gets one `POST` of a `StreamResponse` with the task's current `statusUpdate`, with
+`Authorization: Bearer <credentials>` and/or `X-A2A-Notification-Token: <token>`. All pushes
+start before any is awaited; each has a 5 s timeout. Failures are logged with the task id,
+config id and a failure class only (never the URL, whose query may hold secrets, the token,
+or a body). The URL is re-checked against the current allow-list at delivery.
+
+**SSRF guard** (`ssrf.rs`, applied to every Create URL and every `pushAllowedHosts` entry):
+`https` only; no userinfo, fragment, whitespace, control or non-ASCII characters; at most
+2048 bytes; multi-label DNS names only; `localhost`, `*.localhost`, `*.local`, `*.internal`,
+`*.localdomain`, `*.home.arpa` and `metadata.google.internal` refused; IP literals refused in
+loopback, private (10/8, 172.16/12, 192.168/16), link-local (169.254/16 incl. the cloud
+metadata address, fe80::/10), CGNAT (100.64/10), unspecified, multicast, broadcast,
+documentation and benchmarking ranges, unique-local fc00::/7, and IPv6 forms that embed a
+refused IPv4 address (IPv4-mapped, IPv4-compatible, NAT64, 6to4); any numeric host that is
+not a canonical dotted quad (decimal, octal, hex, short forms) is refused; a port other than
+443 only when that `host:port` is allow-listed.
+
+**Residual risk: DNS rebinding.** The proxy-wasm sandbox has no DNS resolver, so the guard
+checks names, not resolved addresses. An allow-listed hostname whose DNS is changed (or
+rebound) to point at an internal address would receive pushes. Only allow-list hosts whose
+DNS you control or trust; the gateway's own egress controls are the backstop.
+
+**Other limits.** Dedupe is per replica, so a Fin redelivery that lands on a different
+replica pushes again; receivers should treat pushes as idempotent. Push delivery runs
+before the webhook reply, adding up to one push timeout to it. Push secrets sit in the task
+store like other task data (not separately encrypted).
 
 ## Configuration
 
@@ -92,7 +144,7 @@ below 2.14, unknown region, bad enums, inconsistent timings).
 | `escalatedState` (input-required, failed) | `input-required` |
 | `userIdExpr`, `discoveryUserId` | caller header, none |
 | `taskTtlMs`, `maxBlockMs`, `pollIntervalMs`, `cardTtlMs` | 86400000, 30000, 500, 300000 |
-| `pushAllowedHosts` | empty (any public https host) |
+| `pushAllowedHosts` (`host` or `host:port`; the only push targets) | empty (push disabled) |
 | `maxNewConvPerUserHour` (0 = off) | `0` |
 | `streamingMode` (relay, buffered) | `relay` |
 

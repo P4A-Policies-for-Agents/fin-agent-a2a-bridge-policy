@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use crate::a2a::error::{A2aError, Rendered};
 use crate::a2a::route::{Binding, Call};
-use crate::store::TaskHeader;
+use crate::store::{Store, TaskHeader};
 use crate::Ctx;
 
 /// A successful handler result.
@@ -61,8 +61,13 @@ pub fn now_ms<S: DataStorage>(ctx: &Ctx<'_, S>) -> u64 {
 /// distinguished from "no events yet": no header means no task; a header with an empty
 /// event list is a SUBMITTED task.
 pub async fn load_owned<S: DataStorage>(ctx: &Ctx<'_, S>, task_id: &str) -> Result<TaskHeader, A2aError> {
-    match ctx.store.load_header(task_id).await {
-        Some(h) if h.user_id == ctx.user => Ok(h),
+    owned_header(ctx.store, ctx.user, task_id).await
+}
+
+/// [`load_owned`] over a bare store and user, for logic tested without a request context.
+pub async fn owned_header<S: DataStorage>(store: &Store<'_, S>, user: &str, task_id: &str) -> Result<TaskHeader, A2aError> {
+    match store.load_header(task_id).await {
+        Some(h) if h.user_id == user => Ok(h),
         _ => Err(A2aError::TaskNotFound),
     }
 }

@@ -176,13 +176,23 @@ impl Settings {
             Some(v) => return Err(format!("maxNewConvPerUserHour out of range: {v}")),
         };
 
-        let push_allowed_hosts = config
+        // Each entry becomes a registered push service, so it must pass the same SSRF guard
+        // as a push URL. Errors name the index only.
+        let mut push_allowed_hosts = config
             .push_allowed_hosts
             .iter()
             .flatten()
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| !h.is_empty())
-            .collect();
+            .map(|h| h.trim())
+            .enumerate()
+            .filter(|(_, h)| !h.is_empty())
+            .map(|(i, h)| {
+                crate::ssrf::allow_entry_key(h)
+                    .map_err(|e| format!("pushAllowedHosts[{i}] is invalid: {}", e.message().replace("push notification url ", "")))
+            })
+            .collect::<Result<Vec<String>, _>>()?;
+        // One registered service per authority: `host` and `host:443` are the same entry.
+        let mut seen = Vec::with_capacity(push_allowed_hosts.len());
+        push_allowed_hosts.retain(|h| if seen.contains(h) { false } else { seen.push(h.clone()); true });
 
         Ok(Settings {
             access_token,
@@ -227,6 +237,18 @@ mod tests {
     fn cfg(extra: &str) -> Config {
         let json = format!(r#"{{"accessToken":"AT-xyz-1","webhookSecret":"WS-xyz-2"{extra}}}"#);
         serde_json::from_str(&json).expect("test config parses")
+    }
+
+    #[test]
+    fn push_allowed_hosts_validated_and_normalized() {
+        let s = Settings::from_config(&cfg(r#","pushAllowedHosts":[" Hooks.Example.com ","alt.example.com:8443","x.example.com:443","","hooks.example.com:443"]"#))
+            .expect("valid hosts");
+        assert_eq!(s.push_allowed_hosts, vec!["hooks.example.com", "alt.example.com:8443", "x.example.com"]);
+        for bad in ["localhost", "127.0.0.1", "10.0.0.1", "https://hooks.example.com", "hooks.example.com/a", "user@hooks.example.com", "single"] {
+            let err = Settings::from_config(&cfg(&format!(r#","pushAllowedHosts":["ok.example.com","{bad}"]"#))).unwrap_err();
+            assert!(err.contains("pushAllowedHosts[1]"), "{bad}: {err}");
+            assert!(!err.contains(bad), "the value is not echoed: {err}");
+        }
     }
 
     #[test]

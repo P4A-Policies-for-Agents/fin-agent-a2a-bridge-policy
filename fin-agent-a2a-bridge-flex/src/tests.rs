@@ -71,9 +71,14 @@ mod pipeline {
     }
 
     fn tester_with(extra: Value, respond: Responder) -> (UnitTest, Calls) {
+        let (builder, calls) = builder_with(extra, respond);
+        (builder.with_entrypoint(crate::configure), calls)
+    }
+
+    fn builder_with(extra: Value, respond: Responder) -> (UnitTestBuilder, Calls) {
         let calls: Calls = Rc::new(RefCell::new(Vec::new()));
         let seen = calls.clone();
-        let tester = UnitTestBuilder::default()
+        let builder = UnitTestBuilder::default()
             .set_log_level(UnitLogLevel::Disabled)
             .with_config(config(extra))
             .with_http_upstream_from_authority(FIN_HOST, move |req: UnitHttpRequest| {
@@ -87,9 +92,8 @@ mod pipeline {
                 }
                 seen.borrow_mut().push((path.clone(), body.clone()));
                 respond(&path, &body)
-            })
-            .with_entrypoint(crate::configure);
-        (tester, calls)
+            });
+        (builder, calls)
     }
 
     fn tester(extra: Value) -> (UnitTest, Calls) {
@@ -616,5 +620,226 @@ mod pipeline {
         let (mut t, _) = tester(json!({}));
         let big = "x".repeat(crate::handlers::webhook::MAX_WEBHOOK_BODY_BYTES + 1);
         assert_eq!(t.request(webhook_req(&big, None)).status_code(), 413);
+    }
+
+    // ---- Push notifications (Task 10) ----------------------------------------------------
+
+    /// One push the mock receivers saw.
+    #[derive(Debug, Clone)]
+    struct Push {
+        host: &'static str,
+        path: String,
+        authorization: Option<String>,
+        token: Option<String>,
+        body: Value,
+    }
+
+    type Pushes = Rc<RefCell<Vec<Push>>>;
+
+    const HOOKS: &str = "hooks.example.com";
+    const FAILING: &str = "err.example.com";
+    /// Allow-listed (so registered) but with no mock behind it: dispatch fails like an
+    /// unreachable host.
+    const DOWN: &str = "down.example.com";
+
+    /// Fin plus push receivers: `hooks.example.com` answers 200, `err.example.com` 500.
+    fn push_tester() -> (UnitTest, Pushes) {
+        let pushes: Pushes = Rc::new(RefCell::new(Vec::new()));
+        let (mut builder, _) = builder_with(json!({"pushAllowedHosts": [HOOKS, FAILING, DOWN]}), Rc::new(echo_ack));
+        for (host, status) in [(HOOKS, 200), (FAILING, 500)] {
+            let seen = pushes.clone();
+            builder = builder.with_http_upstream_from_authority(host, move |req: UnitHttpRequest| {
+                seen.borrow_mut().push(Push {
+                    host,
+                    path: req.header(":path").unwrap_or_default().to_string(),
+                    authorization: header(&req, "authorization").map(str::to_owned),
+                    token: header(&req, "x-a2a-notification-token").map(str::to_owned),
+                    body: serde_json::from_slice(req.body()).unwrap_or(Value::Null),
+                });
+                UnitHttpResponse::new(status)
+            });
+        }
+        (builder.with_entrypoint(crate::configure), pushes)
+    }
+
+    fn rest(method: &str, path: &str, user: &str, body: Option<Value>) -> UnitHttpRequest {
+        let req = match method {
+            "POST" => UnitHttpRequest::post(),
+            "DELETE" => UnitHttpRequest::delete(),
+            _ => UnitHttpRequest::get(),
+        };
+        let mut req = req.with_path(path).with_header("a2a-version", "1.0").with_header("x-user-id", user);
+        if let Some(b) = body {
+            req = req.with_header("content-type", "application/json").with_body(b.to_string());
+        }
+        req
+    }
+
+    fn create_push(t: &mut UnitTest, task: &str, id: &str, url: &str, extra: Value) {
+        let mut params = json!({"taskId": task, "id": id, "url": url});
+        if let (Some(p), Some(more)) = (params.as_object_mut(), extra.as_object()) {
+            p.extend(more.clone());
+        }
+        let r = t.request(rpc("CreateTaskPushNotificationConfig", params));
+        assert_eq!(body(&r)["result"]["id"], id, "create {id}: {}", body(&r));
+    }
+
+    fn replied_webhook(task: &str, created_at_ms: u64) -> UnitHttpRequest {
+        let payload = json!({
+            "event_name": "fin_replied", "conversation_id": task, "status": "complete",
+            "message": {"body": "hello"}, "created_at_ms": created_at_ms
+        })
+        .to_string();
+        webhook_req(&payload, Some(webhook_sig(&payload)))
+    }
+
+    /// Request-phase path on local storage (test-build `open_storage`); the remote-storage
+    /// composition is Task 13's hard gate.
+    #[test]
+    fn create_get_list_delete_push_config_both_bindings() {
+        let (mut t, pushes) = push_tester();
+        let id = start_task(&mut t, "m1");
+        let base = format!("/tasks/{id}/pushNotificationConfigs");
+
+        // Create: JSON-RPC and HTTP+JSON. Secrets never come back.
+        let r = t.request(rpc(
+            "CreateTaskPushNotificationConfig",
+            json!({"taskId": id, "id": "c1", "url": "https://hooks.example.com/a2a", "token": "tok-1"}),
+        ));
+        let created = &body(&r)["result"];
+        assert_eq!((created["id"].as_str(), created["taskId"].as_str()), (Some("c1"), Some(id.as_str())));
+        assert!(created.get("token").is_none());
+        let r = t.request(rest(
+            "POST",
+            &base,
+            "alice",
+            Some(json!({"id": "c2", "url": "https://hooks.example.com/b", "authentication": {"scheme": "Bearer", "credentials": "cr-2"}})),
+        ));
+        assert_eq!(r.status_code(), 200);
+        let b = body(&r);
+        assert_eq!((b["id"].as_str(), b["authentication"]["scheme"].as_str()), (Some("c2"), Some("Bearer")));
+        assert!(!b.to_string().contains("cr-2"));
+
+        // List and Get on both bindings.
+        let r = t.request(rpc("ListTaskPushNotificationConfigs", json!({"taskId": id})));
+        assert_eq!(body(&r)["result"]["configs"].as_array().map(Vec::len), Some(2));
+        let r = t.request(rest("GET", &base, "alice", None));
+        assert_eq!(r.status_code(), 200);
+        assert_eq!(body(&r)["configs"].as_array().map(Vec::len), Some(2));
+        let r = t.request(rpc("GetTaskPushNotificationConfig", json!({"taskId": id, "id": "c2"})));
+        assert_eq!(body(&r)["result"]["url"], "https://hooks.example.com/b");
+        let r = t.request(rest("GET", &format!("{base}/c1"), "alice", None));
+        assert_eq!((r.status_code(), body(&r)["url"].as_str()), (200, Some("https://hooks.example.com/a2a")));
+        assert!(!String::from_utf8_lossy(r.body()).contains("tok-1"));
+
+        // Delete on both bindings; then nothing is listed.
+        let r = t.request(rpc("DeleteTaskPushNotificationConfig", json!({"taskId": id, "id": "c1"})));
+        assert_eq!(body(&r)["result"], json!({}));
+        let r = t.request(rest("DELETE", &format!("{base}/c2"), "alice", None));
+        assert_eq!((r.status_code(), body(&r)), (200, json!({})));
+        let r = t.request(rpc("ListTaskPushNotificationConfigs", json!({"taskId": id})));
+        assert_eq!(body(&r)["result"]["configs"], json!([]));
+        assert_eq!(t.request(rest("GET", &format!("{base}/c1"), "alice", None)).status_code(), 404);
+
+        // A refused URL is InvalidParams on both bindings, with a fixed message.
+        let r = t.request(rpc(
+            "CreateTaskPushNotificationConfig",
+            json!({"taskId": id, "url": "https://169.254.169.254/latest", "token": "tok-x"}),
+        ));
+        assert_eq!(rpc_error_code(&r), -32602);
+        assert!(!String::from_utf8_lossy(r.body()).contains("tok-x"));
+        let r = t.request(rest("POST", &base, "alice", Some(json!({"url": "https://not-listed.example.com/a"}))));
+        assert_eq!(r.status_code(), 400);
+        assert!(!String::from_utf8_lossy(r.body()).contains("not-listed"));
+        assert!(pushes.borrow().is_empty(), "config methods never push");
+    }
+
+    /// Request-phase path on local storage; the remote-storage composition is Task 13's.
+    #[test]
+    fn webhook_event_triggers_one_push_per_config() {
+        let (mut t, pushes) = push_tester();
+        let id = start_task(&mut t, "m1");
+        create_push(&mut t, &id, "c1", "https://hooks.example.com/a2a?k=v", json!({"token": "tok-1"}));
+        create_push(
+            &mut t,
+            &id,
+            "c2",
+            "https://hooks.example.com/other",
+            json!({"authentication": {"scheme": "Bearer", "credentials": "cr-2"}}),
+        );
+        create_push(&mut t, &id, "c3", "https://hooks.example.com/gone", json!({}));
+        let r = t.request(rpc("DeleteTaskPushNotificationConfig", json!({"taskId": id, "id": "c3"})));
+        assert_eq!(body(&r)["result"], json!({}));
+
+        let r = t.request(replied_webhook(&id, 4_000_000_000_000));
+        assert_eq!((r.status_code(), body(&r)), (200, json!({"ok": true})));
+
+        let seen = pushes.borrow();
+        assert_eq!(seen.len(), 2, "one push per live config, none for the tombstoned one: {seen:?}");
+        let by_path = |p: &str| seen.iter().find(|x| x.path == p).unwrap_or_else(|| panic!("no push to {p}: {seen:?}"));
+        let c1 = by_path("/a2a?k=v");
+        assert_eq!((c1.token.as_deref(), c1.authorization.as_deref()), (Some("tok-1"), None));
+        let c2 = by_path("/other");
+        assert_eq!((c2.token.as_deref(), c2.authorization.as_deref()), (None, Some("Bearer cr-2")));
+        for p in seen.iter() {
+            assert_eq!(p.host, HOOKS);
+            assert_eq!(p.body["statusUpdate"]["taskId"], id.as_str());
+            assert_eq!(p.body["statusUpdate"]["status"]["state"], "TASK_STATE_COMPLETED");
+        }
+    }
+
+    /// Request-phase path on local storage; the remote-storage composition is Task 13's.
+    #[test]
+    fn duplicate_webhook_no_second_push() {
+        let (mut t, pushes) = push_tester();
+        let id = start_task(&mut t, "m1");
+        create_push(&mut t, &id, "c1", "https://hooks.example.com/a2a", json!({}));
+        assert_eq!(t.request(replied_webhook(&id, 4_000_000_000_000)).status_code(), 200);
+        assert_eq!(t.request(replied_webhook(&id, 4_000_000_000_000)).status_code(), 200);
+        assert_eq!(pushes.borrow().len(), 1, "a redelivered event sends no push");
+        // A new event pushes again.
+        assert_eq!(t.request(replied_webhook(&id, 4_000_000_000_001)).status_code(), 200);
+        assert_eq!(pushes.borrow().len(), 2);
+    }
+
+    /// Request-phase path on local storage; the remote-storage composition is Task 13's.
+    #[test]
+    fn push_to_unreachable_url_does_not_fail_webhook() {
+        let (mut t, pushes) = push_tester();
+        let id = start_task(&mut t, "m1");
+        create_push(&mut t, &id, "c1", "https://down.example.com/a2a", json!({"token": "tok-1"}));
+        create_push(&mut t, &id, "c2", "https://err.example.com/a2a", json!({}));
+        create_push(&mut t, &id, "c3", "https://hooks.example.com/a2a", json!({}));
+        let r = t.request(replied_webhook(&id, 4_000_000_000_000));
+        assert_eq!((r.status_code(), body(&r)), (200, json!({"ok": true})));
+        let hosts: Vec<&str> = pushes.borrow().iter().map(|p| p.host).collect();
+        assert!(hosts.contains(&HOOKS) && hosts.contains(&FAILING), "{hosts:?}");
+        // The event is stored regardless of push outcomes.
+        let r = t.request(rpc("GetTask", json!({"id": id})));
+        assert_eq!(state_of(&body(&r)["result"]), "TASK_STATE_COMPLETED");
+    }
+
+    /// Request-phase path on local storage. Another user's task is TaskNotFound for every
+    /// push-config method, on both bindings.
+    #[test]
+    fn other_users_push_config_is_task_not_found() {
+        let (mut t, _) = push_tester();
+        let id = start_task(&mut t, "m1");
+        create_push(&mut t, &id, "c1", "https://hooks.example.com/a2a", json!({}));
+        for (method, params) in [
+            ("CreateTaskPushNotificationConfig", json!({"taskId": id, "url": "https://hooks.example.com/x"})),
+            ("GetTaskPushNotificationConfig", json!({"taskId": id, "id": "c1"})),
+            ("ListTaskPushNotificationConfigs", json!({"taskId": id})),
+            ("DeleteTaskPushNotificationConfig", json!({"taskId": id, "id": "c1"})),
+        ] {
+            assert_eq!(rpc_error_code(&t.request(rpc_as(Some("bob"), method, params))), -32001, "{method}");
+        }
+        let base = format!("/tasks/{id}/pushNotificationConfigs");
+        assert_eq!(t.request(rest("GET", &base, "bob", None)).status_code(), 404);
+        assert_eq!(t.request(rest("GET", &format!("{base}/c1"), "bob", None)).status_code(), 404);
+        assert_eq!(t.request(rest("DELETE", &format!("{base}/c1"), "bob", None)).status_code(), 404);
+        // Alice's config survived bob's delete attempts.
+        let r = t.request(rpc("GetTaskPushNotificationConfig", json!({"taskId": id, "id": "c1"})));
+        assert_eq!(body(&r)["result"]["id"], "c1");
     }
 }

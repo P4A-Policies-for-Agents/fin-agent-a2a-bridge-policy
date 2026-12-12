@@ -7,8 +7,6 @@
 
 pub mod counters;
 pub mod events;
-// TODO(Task 10): remove once the push handler consumes the push store.
-#[allow(dead_code)]
 pub mod push;
 pub mod registry;
 #[cfg(test)]

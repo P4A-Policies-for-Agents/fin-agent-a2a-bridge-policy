@@ -17,8 +17,6 @@ mod identity;
 // TODO(Task 9): remove once the streaming handlers use the SSE helpers.
 #[allow(dead_code)]
 mod sse;
-// TODO(Task 10): remove once push-config creation runs the SSRF guard.
-#[allow(dead_code)]
 mod ssrf;
 mod store;
 
@@ -59,24 +57,37 @@ pub struct Ctx<'a, S: DataStorage> {
     pub timer: &'a Timer,
     /// The resolved caller identity (Fin `user.id`).
     pub user: &'a str,
+    /// Push destinations registered in [`init`], one per `pushAllowedHosts` entry.
+    pub push_targets: &'a [handlers::push::PushTarget],
 }
 
-/// Flex init: runs once per replica before `configure` and registers the Intercom cluster.
+/// Flex init: runs once per replica before `configure` and registers the Intercom cluster
+/// and one cluster per `pushAllowedHosts` entry.
 ///
-/// The `Service` comes from `fin::client::fin_service`, which `configure` also uses, so the
-/// cluster name derived from the authority is identical in both entrypoints. An invalid
-/// configuration skips registration here; `configure` reports the error.
+/// The `Service`s come from `fin::client::fin_service` and `handlers::push::targets`, which
+/// `configure` also uses, so the cluster names derived from the authorities are identical in
+/// both entrypoints. PDK 1.11 has no request-time service registration, which is why push
+/// delivery is limited to allow-listed hosts. An invalid configuration skips registration
+/// here; `configure` reports the error.
 #[pdk::hl::entrypoint_flex]
 fn init(abi: &dyn pdk::flex_abi::api::FlexAbi) -> Result<(), anyhow::Error> {
     // Never echo the raw bytes: they carry the access token and webhook secret.
     let parsed = serde_json::from_slice::<Config>(abi.get_configuration())
         .map_err(|e| e.to_string())
         .and_then(|c| Settings::from_config(&c))
-        .and_then(|s| fin::client::fin_service(&s));
+        .and_then(|s| Ok((fin::client::fin_service(&s)?, handlers::push::targets(&s)?, s.host)));
     match parsed {
-        Ok(service) => abi.service_create(service)?,
+        Ok((fin, push_targets, fin_host)) => {
+            abi.service_create(fin)?;
+            for target in push_targets {
+                // The Fin cluster already exists under this authority.
+                if target.authority != fin_host {
+                    abi.service_create(target.service)?;
+                }
+            }
+        }
         // Generic on purpose: a serde error can quote configuration values.
-        Err(_) => abi.log_warn(&format!("{LOG} Fin service not registered: invalid configuration")),
+        Err(_) => abi.log_warn(&format!("{LOG} services not registered: invalid configuration")),
     }
     abi.setup()?;
     Ok(())
@@ -113,6 +124,7 @@ struct Env<S: DataStorage> {
     storage: S,
     replica_id: String,
     fin: Service,
+    push_targets: Vec<handlers::push::PushTarget>,
     timer: Timer,
     base_path: String,
 }
@@ -131,6 +143,7 @@ async fn configure(
     let settings = Settings::from_config(&config).map_err(|e| anyhow!("Invalid configuration: {e}"))?;
     identity::header_name(&settings.user_id_expr).map_err(|e| anyhow!("Invalid configuration: {e}"))?;
     let fin = fin::client::fin_service(&settings).map_err(|e| anyhow!("Invalid configuration: {e}"))?;
+    let push_targets = handlers::push::targets(&settings).map_err(|e| anyhow!("Invalid configuration: {e}"))?;
     let ttl = u32::try_from(settings.task_ttl_ms).unwrap_or(u32::MAX);
     let env = Env {
         storage: open_storage(&store_builder, ttl),
@@ -138,6 +151,7 @@ async fn configure(
         timer: clock.period(Duration::from_millis(settings.poll_interval_ms)),
         base_path: metadata.api_metadata.base_path.clone().unwrap_or_else(|| "/".to_string()),
         fin,
+        push_targets,
         settings,
     };
 
@@ -209,7 +223,23 @@ async fn dispatch<S: DataStorage>(rs: RequestState, client: HttpClient, env: &En
         let signature = h.header(fin::webhook::SIGNATURE_HEADER);
         let state = headers_state.into_headers_body_state().await;
         let body = state.handler().body();
-        return respond(handlers::webhook::handle(&env.settings, &store, &body, signature.as_deref()).await, Vec::new());
+        let ingested = handlers::webhook::handle(&env.settings, &store, &body, signature.as_deref()).await;
+        // Pushes go out only for a first sighting and never change the reply to Fin.
+        if let Some(event) = &ingested.first_seen {
+            if let Some(header) = store.load_header(&event.conversation_id).await {
+                let ctx = Ctx {
+                    settings: &env.settings,
+                    store: &store,
+                    client: &client,
+                    fin: &env.fin,
+                    timer: &env.timer,
+                    user: &header.user_id,
+                    push_targets: &env.push_targets,
+                };
+                handlers::push::notify(&ctx, &header).await;
+            }
+        }
+        return respond(ingested.reply, Vec::new());
     }
 
     // Classify on headers alone to learn whether this is A2A traffic and its binding.
@@ -270,6 +300,7 @@ async fn dispatch<S: DataStorage>(rs: RequestState, client: HttpClient, env: &En
         fin: &env.fin,
         timer: &env.timer,
         user: &user,
+        push_targets: &env.push_targets,
     };
     let binding = call.binding;
     let rpc_id = call.rpc_id.clone();
@@ -289,13 +320,11 @@ async fn run<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Reply, A2aE
         Op::GetTask => handlers::tasks::get(ctx, call).await,
         Op::ListTasks => handlers::tasks::list(ctx, call).await,
         Op::CancelTask => handlers::tasks::cancel(ctx, call).await,
-        // TODO(Task 9): streaming; TODO(Task 10): push configs; TODO(Task 11): extended card.
-        Op::SendStreamingMessage
-        | Op::SubscribeToTask
-        | Op::CreatePush
-        | Op::GetPush
-        | Op::ListPush
-        | Op::DeletePush
-        | Op::GetExtendedAgentCard => Err(A2aError::UnsupportedOperation("operation is not available".into())),
+        Op::CreatePush => handlers::push::create(ctx, call).await,
+        Op::GetPush => handlers::push::get(ctx, call).await,
+        Op::ListPush => handlers::push::list(ctx, call).await,
+        Op::DeletePush => handlers::push::delete(ctx, call).await,
+        // TODO(Task 9): streaming; TODO(Task 11): extended card.
+        Op::SendStreamingMessage | Op::SubscribeToTask | Op::GetExtendedAgentCard => Err(A2aError::UnsupportedOperation("operation is not available".into())),
     }
 }

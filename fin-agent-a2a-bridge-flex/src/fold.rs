@@ -128,8 +128,8 @@ fn artifact_update(after: &Task, artifact: &Artifact) -> StreamResponse {
     })
 }
 
-#[allow(dead_code)] // TODO(Task 9): remove once streaming uses it.
-fn status_update(after: &Task) -> StreamResponse {
+/// A `StreamResponse` carrying the task's current status (stream events and push bodies).
+pub fn status_update(after: &Task) -> StreamResponse {
     StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
         task_id: after.id.clone(),
         context_id: after.context_id.clone(),

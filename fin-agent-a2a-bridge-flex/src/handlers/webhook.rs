@@ -3,13 +3,16 @@
 //!
 //! Order matters: size cap, then signature, then parse, then write. Nothing is written for
 //! an unsigned or malformed request, and error bodies carry fixed text only (no signature,
-//! secret, conversation id or upstream data). Push fan-out is not done here.
+//! secret, conversation id or upstream data). Push fan-out is not done here: [`handle`]
+//! reports the first sighting of an event and the dispatcher sends the pushes, so the
+//! webhook reply never depends on push delivery.
 
 use pdk::data_storage::DataStorage;
 use pdk::logger;
 
 use crate::a2a::error::Rendered;
 use crate::config::Settings;
+use crate::fin::model::FinEvent;
 use crate::fin::webhook::{parse_event, verify_signature, WebhookError};
 use crate::store::Store;
 
@@ -29,41 +32,62 @@ fn ack() -> Rendered {
     reply(200, r#"{"ok":true}"#)
 }
 
+/// Outcome of one webhook delivery.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ingested {
+    /// The response for Fin. Push delivery never changes it.
+    pub reply: Rendered,
+    /// The stored event when this is its first sighting on this replica; push
+    /// notifications are sent for it. `None` for redeliveries and for every error.
+    pub first_seen: Option<FinEvent>,
+}
+
+impl From<Rendered> for Ingested {
+    fn from(reply: Rendered) -> Self {
+        Ingested { reply, first_seen: None }
+    }
+}
+
 /// Handles one `POST <webhookPath>`. `sig` is the raw signature header value.
 pub async fn handle<S: DataStorage>(
     settings: &Settings,
     store: &Store<'_, S>,
     body: &[u8],
     sig: Option<&str>,
-) -> Rendered {
+) -> Ingested {
     if body.len() > MAX_WEBHOOK_BODY_BYTES {
-        return payload_too_large();
+        return payload_too_large().into();
     }
     if body.is_empty() {
-        return reply(400, r#"{"error":"empty body"}"#);
+        return reply(400, r#"{"error":"empty body"}"#).into();
     }
     let verified = sig.is_some_and(|s| verify_signature(settings.webhook_secret.as_bytes(), body, s));
     if !verified {
-        return reply(401, r#"{"error":"invalid signature"}"#);
+        return reply(401, r#"{"error":"invalid signature"}"#).into();
     }
     let event = match parse_event(body) {
         Ok(e) => e,
         // Signed but not one of ours: acknowledge so Fin does not retry, store nothing.
-        Err(WebhookError::UnknownEvent(_)) => return ack(),
-        Err(_) => return reply(400, r#"{"error":"invalid webhook payload"}"#),
+        Err(WebhookError::UnknownEvent(_)) => return ack().into(),
+        Err(_) => return reply(400, r#"{"error":"invalid webhook payload"}"#).into(),
     };
     // Append first (idempotent on the event id), then mark: a failed append stays
     // retryable because Fin's redelivery is not short-circuited by an early marker.
     if let Err(e) = store.append_event(&event).await {
         logger::warn!("[fin-agent-a2a-bridge] webhook event not stored: {e}");
-        return reply(500, r#"{"error":"temporarily unavailable"}"#);
+        return reply(500, r#"{"error":"temporarily unavailable"}"#).into();
     }
     match store.mark_seen(&event.id).await {
-        // TODO(Task 10): fan out push notifications when this is the first sighting.
-        Ok(_first_seen) => {}
-        Err(e) => logger::warn!("[fin-agent-a2a-bridge] webhook dedupe marker not written: {e}"),
+        Ok(true) => Ingested { reply: ack(), first_seen: Some(event) },
+        Ok(false) => ack().into(),
+        // 500 so Fin redelivers: without the marker this replica cannot tell a retry from
+        // a first sighting, so no push is sent now. The retry is idempotent (the append
+        // dedupes on the event id) and its marker write reports the first sighting.
+        Err(e) => {
+            logger::warn!("[fin-agent-a2a-bridge] webhook dedupe marker not written: {e}");
+            reply(500, r#"{"error":"temporarily unavailable"}"#).into()
+        }
     }
-    ack()
 }
 
 #[cfg(test)]
@@ -89,9 +113,13 @@ mod tests {
         mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    fn run(fake: &FakeStorage, body: &[u8], sig: Option<&str>) -> Rendered {
+    fn ingest(fake: &FakeStorage, body: &[u8], sig: Option<&str>) -> Ingested {
         let store = Store::new(fake, "a");
         block_on(handle(&settings(), &store, body, sig))
+    }
+
+    fn run(fake: &FakeStorage, body: &[u8], sig: Option<&str>) -> Rendered {
+        ingest(fake, body, sig).reply
     }
 
     fn signed(fake: &FakeStorage, body: &[u8]) -> Rendered {
@@ -213,5 +241,38 @@ mod tests {
         assert_eq!(run(&fake, b"", Some(&sign(b""))).status, 400);
         assert_eq!(run(&fake, b"", None).status, 400);
         assert_eq!(fake.attempts.get(), 0);
+    }
+
+    #[test]
+    fn first_sighting_reported_once() {
+        let fake = FakeStorage::default();
+        let first = ingest(&fake, REPLIED, Some(&sign(REPLIED)));
+        assert_eq!(first.reply.status, 200);
+        assert_eq!(first.first_seen.map(|e| e.conversation_id), Some("c1".to_string()));
+        let again = ingest(&fake, REPLIED, Some(&sign(REPLIED)));
+        assert_eq!(again.reply.status, 200);
+        assert!(again.first_seen.is_none(), "a redelivery triggers no push");
+        // Errors and ignored events never report a sighting.
+        assert!(ingest(&fake, REPLIED, None).first_seen.is_none());
+        let unknown = br#"{"event_name":"something_new","conversation_id":"c1","created_at_ms":1}"#;
+        assert!(ingest(&fake, unknown, Some(&sign(unknown))).first_seen.is_none());
+    }
+
+    /// A failed dedupe-marker write is a 500 so Fin redelivers. The retry is idempotent:
+    /// `append_event` dedupes on the event id, and the retry's marker write reports the
+    /// first sighting, so pushes go out exactly once.
+    #[test]
+    fn mark_seen_storage_error_returns_500() {
+        let fake = FakeStorage::default();
+        *fake.fail_keys_containing.borrow_mut() = Some(":seen:".into());
+        let failed = ingest(&fake, REPLIED, Some(&sign(REPLIED)));
+        assert_eq!((failed.reply.status, failed.reply.body.as_str()), (500, r#"{"error":"temporarily unavailable"}"#));
+        assert!(failed.first_seen.is_none(), "no push when the marker is not written");
+        *fake.fail_keys_containing.borrow_mut() = None;
+        let retry = ingest(&fake, REPLIED, Some(&sign(REPLIED)));
+        assert_eq!(retry.reply.status, 200);
+        assert!(retry.first_seen.is_some(), "the retry sends the pushes");
+        let store = Store::new(&fake, "a");
+        assert_eq!(block_on(store.load_events("c1")).len(), 1, "the retry appends nothing new");
     }
 }

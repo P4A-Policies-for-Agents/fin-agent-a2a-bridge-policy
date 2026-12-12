@@ -107,7 +107,9 @@ spec:
     pushAllowedHosts:
       title: Push Allowed Hosts
       description: >
-        Hostnames that push notification targets may use. Empty allows any public https host.
+        Hosts (host or host:port) that push notifications may be sent to. Each entry is
+        registered as an outbound service, and only these hosts are accepted as push
+        targets. Empty disables push notifications.
       type: array
       items:
         type: string

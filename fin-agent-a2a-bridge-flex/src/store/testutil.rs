@@ -21,6 +21,8 @@ pub struct FakeStorage {
     pub fail_next_write: Cell<bool>,
     /// Reject every `Cas` write.
     pub fail_cas_always: Cell<bool>,
+    /// Fail every write whose key contains this text with a backend error (not a CAS miss).
+    pub fail_keys_containing: RefCell<Option<String>>,
 }
 
 impl FakeStorage {
@@ -44,6 +46,9 @@ impl DataStorage for FakeStorage {
         self.attempts.set(self.attempts.get() + 1);
         if self.fail_next_write.replace(false) {
             return Err(DataStorageError::CasMismatch);
+        }
+        if self.fail_keys_containing.borrow().as_deref().is_some_and(|f| key.contains(f)) {
+            return Err(DataStorageError::Unexpected("injected storage failure".into()));
         }
         let text = serde_json::to_string(item).map_err(|e| DataStorageError::Unexpected(e.to_string()))?;
         // The Store stores `String`s; unwrap the JSON string layer the fake adds.
