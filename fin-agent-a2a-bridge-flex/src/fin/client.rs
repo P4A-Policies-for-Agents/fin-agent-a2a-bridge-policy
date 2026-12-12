@@ -116,6 +116,10 @@ pub fn capabilities_request() -> FinRequest {
 
 /// Percent-encode one path segment (RFC 3986 unreserved characters pass through).
 fn encode_segment(s: &str) -> String {
+    // A segment made only of dots ("." / "..") would be normalized away; encode each dot.
+    if !s.is_empty() && s.bytes().all(|b| b == b'.') {
+        return "%2E".repeat(s.len());
+    }
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -291,6 +295,14 @@ mod tests {
         assert!(matches!(map_http_error(500, None), A2aError::Upstream(_)));
         assert!(matches!(map_http_error(503, None), A2aError::Upstream(_)));
         assert!(matches!(map_http_error(422, None), A2aError::Upstream(_)));
+    }
+
+    #[test]
+    fn procedure_id_dot_segments_are_encoded() {
+        assert_eq!(procedure_request("..", "c", "u", None).path, "/fin/procedures/%2E%2E/run");
+        assert_eq!(procedure_request(".", "c", "u", None).path, "/fin/procedures/%2E/run");
+        assert_eq!(procedure_request("proc_123", "c", "u", None).path, "/fin/procedures/proc_123/run");
+        assert_eq!(procedure_request("a.b", "c", "u", None).path, "/fin/procedures/a.b/run");
     }
 
     #[test]

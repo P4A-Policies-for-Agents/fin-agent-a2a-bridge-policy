@@ -188,10 +188,8 @@ pub fn parse_event(bytes: &[u8]) -> Result<FinEvent, WebhookError> {
             let body = str_field(msg, "body").ok_or(WebhookError::MissingField("message.body"))?;
             // Docs: absent `format` means the body is HTML.
             let format = str_field(msg, "format").unwrap_or("html");
-            let status = match str_field(&v, "status") {
-                Some(s) => Some(status_of(s)?),
-                None => None,
-            };
+            // An unrecognised status must not drop the reply body.
+            let status = str_field(&v, "status").and_then(FinStatus::parse);
             EventKind::Replied {
                 body: body.to_string(),
                 format: format.to_string(),
@@ -366,6 +364,22 @@ mod tests {
         assert!(matches!(
             parse_event(br#"{"event_name":"fin_replied","conversation_id":"c","message":{"body":"x"},"created_at_ms":"garbage"}"#),
             Err(WebhookError::InvalidTimestamp)
+        ));
+    }
+
+    #[test]
+    fn fin_replied_with_unknown_status_keeps_reply_with_none() {
+        let body = br#"{"event_name":"fin_replied","conversation_id":"c1","message":{"body":"hello"},"status":"brand_new","created_at_ms":1}"#;
+        match parse_event(body).unwrap().kind {
+            EventKind::Replied { body, status, .. } => {
+                assert_eq!(body, "hello");
+                assert_eq!(status, None);
+            }
+            o => panic!("{o:?}"),
+        }
+        assert!(matches!(
+            parse_event(br#"{"event_name":"fin_status_updated","conversation_id":"c","status":"brand_new","created_at_ms":1}"#),
+            Err(WebhookError::UnknownStatus(_))
         ));
     }
 
