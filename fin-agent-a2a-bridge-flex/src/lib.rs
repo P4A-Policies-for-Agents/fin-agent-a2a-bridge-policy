@@ -7,6 +7,7 @@
 #![allow(dead_code)] // modules are filled in by later tasks
 
 mod a2a;
+mod civil;
 mod config;
 mod fin;
 mod fold;
