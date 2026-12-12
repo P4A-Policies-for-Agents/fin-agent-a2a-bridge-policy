@@ -182,6 +182,18 @@ pub fn parse_ack(bytes: &[u8]) -> Result<Ack, FinError> {
     Ok(Ack { conversation_id: conversation_id.to_string(), status })
 }
 
+/// The `conversation_id` of an acknowledgement, and nothing else. For a user-only escalate it
+/// is the only field the policy needs (Fin picks the conversation); its absence is an invalid
+/// response rather than something to guess around.
+pub fn parse_conversation_id(bytes: &[u8]) -> Result<String, FinError> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|_| FinError::BadResponse("not JSON"))?;
+    v.get("conversation_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or(FinError::BadResponse("missing conversation_id"))
+}
+
 pub fn map_http_error(status: u16, retry_after_s: Option<u32>) -> A2aError {
     match status {
         401 | 403 => A2aError::UpstreamAuth,

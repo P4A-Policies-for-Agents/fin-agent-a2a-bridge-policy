@@ -26,10 +26,11 @@ use crate::a2a::types::{Message, Role, Task, TaskState};
 use crate::config::Mode;
 use crate::fin::capabilities::procedure_from_skill;
 use crate::fin::client::{
-    ask_request, call, escalate_request, parse_ack, procedure_request, reply_request, start_request, EscalateTarget, FinRequest,
+    ask_request, call, escalate_request, parse_ack, parse_conversation_id, procedure_request, reply_request, start_request, EscalateTarget, FinRequest,
 };
 use crate::fin::model::{to_hex, EventKind, FinEvent, FinStatus};
 use crate::guard;
+use crate::store::escalate::ClaimOutcome;
 use crate::store::TaskHeader;
 use crate::{fold, Ctx};
 
@@ -287,10 +288,9 @@ async fn run_procedure<S: DataStorage>(ctx: &Ctx<'_, S>, input: &Input, procedur
     }
 }
 
-/// Local event that moves the task to Fin's `escalated` status, so the state follows
-/// `escalatedState`. Placed after the user message (at least 1 ms later) in the fold order.
-async fn record_escalated<S: DataStorage>(ctx: &Ctx<'_, S>, conversation_id: &str, after_ms: u64) -> Result<(), A2aError> {
-    let at_ms = now_ms(ctx).max(after_ms.saturating_add(1));
+/// Local event that moves the task to Fin's `escalated` status at `at_ms`, so the state
+/// follows `escalatedState`. The id is deterministic, so repeating it is a no-op.
+async fn record_escalated<S: DataStorage>(ctx: &Ctx<'_, S>, conversation_id: &str, at_ms: u64) -> Result<(), A2aError> {
     let event = FinEvent::new(conversation_id, at_ms, EventKind::StatusUpdated { status: FinStatus::Escalated, reason: None });
     ctx.store.append_event(&event).await.map(|_| ()).map_err(|e| {
         logger::warn!("[fin-agent-a2a-bridge] could not record escalation: {e}");
@@ -298,32 +298,90 @@ async fn record_escalated<S: DataStorage>(ctx: &Ctx<'_, S>, conversation_id: &st
     })
 }
 
-/// `escalate`: by conversation id when the message names an owned task, else by the caller's
-/// user id (a new task, always in conversation mode: an escalation is not a one-shot ask).
-/// A 2xx from Fin is taken as the escalation; the response body is not interpreted.
-async fn escalate<S: DataStorage>(ctx: &Ctx<'_, S>, input: &Input) -> Result<TaskHeader, A2aError> {
-    let context = Some(input.text.as_str());
-    let (header, escalated_at) = match &input.task_id {
-        Some(task_id) => {
-            let header = existing(ctx, task_id, Gate::NotTerminal).await?;
-            let now = now_ms(ctx);
-            let req = escalate_request(EscalateTarget::Conversation(task_id), context);
-            call(ctx.client, ctx.fin, ctx.settings, &req).await.map_err(|e| e.to_a2a())?;
-            record_user_message(ctx, task_id, input, now).await?;
-            (header, Some(now))
-        }
-        None => {
-            let (header, fresh) = open(ctx, input, Mode::Conversation, |_, _| {
-                Ok(escalate_request(EscalateTarget::User(ctx.user), context))
-            })
-            .await?;
-            let at = fresh.then_some(header.created_at_ms);
-            (header, at)
+/// `escalate` without a task: Fin escalates the caller's user and picks the conversation, so
+/// the task is tracked under the conversation id Fin returns, which is required. A claim
+/// record (see `store::escalate`) maps the retry key (the minted id) to Fin's id, so a retry
+/// of the same message makes no second Fin call. Every write after the Fin call is
+/// idempotent (existing header, deterministic event ids), so a retry also repairs a task
+/// whose bookkeeping was cut short.
+async fn escalate_by_user<S: DataStorage>(ctx: &Ctx<'_, S>, input: &Input) -> Result<TaskHeader, A2aError> {
+    let storage_err = |what: &str, e: crate::store::registry::StoreError| {
+        logger::warn!("[fin-agent-a2a-bridge] {what}: {e}");
+        A2aError::Internal("storage unavailable".into())
+    };
+    let minted = mint_conversation_id(ctx.user, &input.message_id);
+    let now = now_ms(ctx);
+    let minted_ref = minted.as_str();
+    let release = |reason: &'static str| async move {
+        if let Err(e) = ctx.store.release_escalation(minted_ref, now).await {
+            logger::warn!("[fin-agent-a2a-bridge] could not release escalation claim ({reason}): {e}");
         }
     };
-    if let Some(at) = escalated_at {
-        record_escalated(ctx, &header.task_id, at).await?;
+    let (fin_id, at) = match ctx.store.claim_escalation(&minted, now).await.map_err(|e| storage_err("escalation claim", e))? {
+        ClaimOutcome::Done { fin_id, at_ms } => (fin_id, at_ms),
+        ClaimOutcome::InProgress => {
+            return Err(A2aError::Upstream("an escalation for this message is already in progress".into()))
+        }
+        ClaimOutcome::Won => {
+            if !guard::allow_new_conversation(ctx.store, ctx.settings, ctx.user, now).await {
+                release("rate limited").await;
+                return Err(A2aError::RateLimited { retry_after_s: Some(guard::retry_after_s(now)) });
+            }
+            let req = escalate_request(EscalateTarget::User(ctx.user), Some(input.text.as_str()));
+            let body = match call(ctx.client, ctx.fin, ctx.settings, &req).await {
+                Ok(b) => b,
+                Err(e) => {
+                    release("fin call failed").await;
+                    return Err(e.to_a2a());
+                }
+            };
+            let fin_id = match parse_conversation_id(&body) {
+                Ok(id) => id,
+                Err(e) => {
+                    logger::warn!("[fin-agent-a2a-bridge] {e}");
+                    release("invalid ack").await;
+                    return Err(e.to_a2a());
+                }
+            };
+            if let Err(e) = ctx.store.finish_escalation(&minted, &fin_id, now).await {
+                // The task is still created below; a retry before the claim goes stale is
+                // refused instead of escalating twice.
+                logger::warn!("[fin-agent-a2a-bridge] could not record escalation alias: {e}");
+            }
+            (fin_id, now)
+        }
+    };
+    let header = match ctx.store.load_header(&fin_id).await {
+        Some(h) if h.user_id == ctx.user => h,
+        Some(_) => return Err(A2aError::TaskNotFound),
+        None => {
+            let h = TaskHeader { task_id: fin_id.clone(), user_id: ctx.user.to_string(), created_at_ms: at, mode: Mode::Conversation };
+            ctx.store.put_header(&h).await.map_err(|e| storage_err("could not store task header", e))?;
+            h
+        }
+    };
+    record_user_message(ctx, &fin_id, input, at).await?;
+    record_escalated(ctx, &fin_id, at.saturating_add(1)).await?;
+    Ok(header)
+}
+
+/// `escalate`: by conversation id when the message names an owned task, else by the caller's
+/// user id (a new task, always in conversation mode: an escalation is not a one-shot ask).
+/// A 2xx from Fin is taken as the escalation. Escalating a task that is already escalated is
+/// an idempotent no-op that returns the task as it stands, with no second Fin call.
+async fn escalate<S: DataStorage>(ctx: &Ctx<'_, S>, input: &Input) -> Result<TaskHeader, A2aError> {
+    let Some(task_id) = &input.task_id else {
+        return escalate_by_user(ctx, input).await;
+    };
+    let header = existing(ctx, task_id, Gate::NotTerminal).await?;
+    if fold::is_escalated(&ctx.store.load_events(task_id).await) {
+        return Ok(header);
     }
+    let now = now_ms(ctx);
+    let req = escalate_request(EscalateTarget::Conversation(task_id), Some(input.text.as_str()));
+    call(ctx.client, ctx.fin, ctx.settings, &req).await.map_err(|e| e.to_a2a())?;
+    record_user_message(ctx, task_id, input, now).await?;
+    record_escalated(ctx, task_id, now.saturating_add(1)).await?;
     Ok(header)
 }
 

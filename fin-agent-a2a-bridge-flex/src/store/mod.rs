@@ -7,6 +7,7 @@
 
 pub mod card;
 pub mod counters;
+pub mod escalate;
 pub mod events;
 pub mod push;
 pub mod registry;

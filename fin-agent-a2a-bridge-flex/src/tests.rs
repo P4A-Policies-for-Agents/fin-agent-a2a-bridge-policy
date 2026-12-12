@@ -42,6 +42,8 @@ mod pipeline {
 
     const FIN_HOST: &str = "api.intercom.io";
     const TOKEN: &str = "tok-secret-123";
+    /// The conversation id Fin assigns to a user-only escalation in these tests.
+    const FIN_ESCALATION_ID: &str = "fin-esc-conv-1";
 
     /// Every Fin call the mock saw: (path, JSON body).
     type Calls = Rc<RefCell<Vec<(String, Value)>>>;
@@ -62,7 +64,10 @@ mod pipeline {
 
     /// Acknowledges like Fin: echoes the request's conversation_id.
     fn echo_ack(_path: &str, body: &Value) -> UnitHttpResponse {
-        let ack = json!({"conversation_id": body["conversation_id"], "status": "thinking"});
+        // A user-only escalate carries no conversation_id: Fin answers with ITS OWN id, which
+        // is deliberately different from any id the policy mints.
+        let id = body.get("conversation_id").cloned().unwrap_or_else(|| json!(FIN_ESCALATION_ID));
+        let ack = json!({"conversation_id": id, "status": "thinking"});
         UnitHttpResponse::new(200).with_header("content-type", "application/json").with_body(ack.to_string())
     }
 
@@ -1139,6 +1144,90 @@ mod pipeline {
         assert_eq!(ids(&alice_again), ["ask", "escalate", "run_procedure_alice_proc"]);
         let public = get_card(&mut t).to_string();
         assert!(!public.contains("alice_proc") && !public.contains("bob_proc"));
+    }
+
+    #[test]
+    fn escalate_user_path_requires_ack_conversation_id() {
+        for ack in [json!({"status": "escalated"}), json!({"conversation_id": "", "status": "escalated"}), json!({"conversation_id": 7})] {
+            let payload = ack.to_string();
+            let responder: Responder = Rc::new(move |_: &str, _: &Value| UnitHttpResponse::new(200).with_body(payload.clone()));
+            let (mut t, calls) = tester_with(json!({}), responder);
+            let r = send_skill(&mut t, "alice", "m1", None, "escalate");
+            assert_eq!(rpc_error_code(&r), -32603, "{ack}");
+            assert!(body(&r).to_string().contains("Fin returned an invalid response"), "{}", body(&r));
+            // No task was written for the caller ...
+            let list = t.request(rpc("ListTasks", json!({})));
+            assert_eq!(body(&list)["result"]["tasks"].as_array().map(Vec::len), Some(0), "{ack}");
+            // ... and the claim was released, so a retry may try Fin again.
+            send_skill(&mut t, "alice", "m1", None, "escalate");
+            assert_eq!(calls_to(&calls, "/fin/escalate").len(), 2, "{ack}");
+        }
+    }
+
+    #[test]
+    fn escalate_user_retry_no_second_fin_call() {
+        let (mut t, calls) = tester(json!({}));
+        let first = send_skill(&mut t, "alice", "m1", None, "escalate");
+        let second = send_skill(&mut t, "alice", "m1", None, "escalate");
+        assert_eq!(calls_to(&calls, "/fin/escalate").len(), 1);
+        let id = |r: &UnitHttpResponse| body(r)["result"]["task"]["id"].clone();
+        assert_eq!(id(&first), id(&second));
+        // Another message is another escalation; another user's identical messageId is theirs.
+        send_skill(&mut t, "alice", "m2", None, "escalate");
+        send_skill(&mut t, "bob", "m1", None, "escalate");
+        assert_eq!(calls_to(&calls, "/fin/escalate").len(), 3);
+    }
+
+    #[test]
+    fn escalate_user_fin_id_differs_from_minted_is_tracked_under_fin_id() {
+        let (mut t, calls) = tester(json!({}));
+        let r = send_skill(&mut t, "alice", "m1", None, "escalate");
+        let task = body(&r)["result"]["task"].clone();
+        assert_eq!(task["id"], FIN_ESCALATION_ID, "the task is Fin's conversation, not the minted id");
+        assert_eq!(state_of(&task), "TASK_STATE_INPUT_REQUIRED");
+        let get = t.request(rpc("GetTask", json!({"id": FIN_ESCALATION_ID})));
+        assert_eq!(state_of(&body(&get)["result"]), "TASK_STATE_INPUT_REQUIRED");
+        assert_eq!(rpc_error_code(&t.request(rpc_as(Some("bob"), "GetTask", json!({"id": FIN_ESCALATION_ID})))), -32001);
+        // A follow-up on Fin's id goes to Fin's conversation and is owned by the caller only.
+        t.sleep(Duration::from_secs(5));
+        let r = t.request(rpc("SendMessage", send_params("m2", Some(FIN_ESCALATION_ID), true)));
+        assert_eq!(body(&r)["result"]["task"]["id"], FIN_ESCALATION_ID);
+        let replies = calls_to(&calls, "/fin/reply");
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["conversation_id"], FIN_ESCALATION_ID);
+        let r = t.request(rpc_as(Some("bob"), "SendMessage", send_params("m3", Some(FIN_ESCALATION_ID), true)));
+        assert_eq!(rpc_error_code(&r), -32001);
+        // The retry (same messageId) is deduplicated even though the ids differ.
+        send_skill(&mut t, "alice", "m1", None, "escalate");
+        assert_eq!(calls_to(&calls, "/fin/escalate").len(), 1);
+    }
+
+    #[test]
+    fn escalate_existing_already_escalated_is_idempotent() {
+        // Chosen behavior: a no-op that returns the current task; Fin is not called again.
+        let (mut t, calls) = tester(json!({}));
+        let id = start_task(&mut t, "m0");
+        let first = send_skill(&mut t, "alice", "m1", Some(&id), "escalate");
+        assert_eq!(state_of(&body(&first)["result"]["task"]), "TASK_STATE_INPUT_REQUIRED");
+        t.sleep(Duration::from_secs(5));
+        let second = send_skill(&mut t, "alice", "m2", Some(&id), "escalate");
+        let task = body(&second)["result"]["task"].clone();
+        assert_eq!(task["id"], id.as_str());
+        assert_eq!(state_of(&task), "TASK_STATE_INPUT_REQUIRED");
+        assert_eq!(calls_to(&calls, "/fin/escalate").len(), 1);
+        // A Fin webhook that says escalated counts too.
+        let id2 = start_task(&mut t, "m5");
+        inject(&mut t, &id2, 4_000_000_000_000, status_event(FinStatus::Escalated));
+        t.sleep(Duration::from_secs(5));
+        let r = send_skill(&mut t, "alice", "m6", Some(&id2), "escalate");
+        assert_eq!(state_of(&body(&r)["result"]["task"]), "TASK_STATE_INPUT_REQUIRED");
+        assert_eq!(calls_to(&calls, "/fin/escalate").len(), 1);
+        // A conversation that went back to awaiting a reply is not escalated.
+        let id3 = start_task(&mut t, "m7");
+        inject(&mut t, &id3, 4_000_000_000_001, status_event(FinStatus::AwaitingUserReply));
+        t.sleep(Duration::from_secs(5));
+        send_skill(&mut t, "alice", "m8", Some(&id3), "escalate");
+        assert_eq!(calls_to(&calls, "/fin/escalate").len(), 2);
     }
 
     // ---- Skills routing (Task 12) --------------------------------------------------------

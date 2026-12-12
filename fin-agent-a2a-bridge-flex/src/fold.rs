@@ -9,7 +9,7 @@ use crate::a2a::types::{
 };
 use crate::civil::format_rfc3339_ms;
 use crate::config::{EscalatedState, Mode};
-use crate::fin::model::{map_status, EventKind, FinEvent, Source};
+use crate::fin::model::{map_status, EventKind, FinEvent, FinStatus, Source};
 use crate::store::TaskHeader;
 
 const ARTIFACT_NAME: &str = "fin-reply";
@@ -35,6 +35,23 @@ fn sources_metadata(sources: &[Source]) -> Option<serde_json::Value> {
         .map(|s| json!({"title": s.title, "type": s.kind, "url": s.url}))
         .collect();
     Some(json!({ "sources": list }))
+}
+
+/// True when the latest status Fin reported for the conversation is `escalated`. Events are
+/// ordered like [`task`]; user messages and statuses after the escalation (a human replying)
+/// do not undo it unless a later status says otherwise.
+pub fn is_escalated(events: &[FinEvent]) -> bool {
+    let mut sorted: Vec<&FinEvent> = events.iter().collect();
+    sorted.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms).then_with(|| a.id.cmp(&b.id)));
+    let mut last = None;
+    for ev in sorted {
+        match &ev.kind {
+            EventKind::StatusUpdated { status, .. } => last = Some(*status),
+            EventKind::Replied { status: Some(status), .. } => last = Some(*status),
+            _ => {}
+        }
+    }
+    last == Some(FinStatus::Escalated)
 }
 
 /// Folds the header and every known event into the current A2A `Task`.
@@ -200,6 +217,18 @@ mod tests {
 
     fn status(id: &str, at: u64, s: FinStatus) -> FinEvent {
         ev(id, at, EventKind::StatusUpdated { status: s, reason: None })
+    }
+
+    #[test]
+    fn is_escalated_follows_the_latest_status() {
+        assert!(!is_escalated(&[]));
+        assert!(!is_escalated(&[user("u", 1, "hi")]));
+        assert!(is_escalated(&[user("u", 1, "hi"), status("s", 2, FinStatus::Escalated)]));
+        // Out-of-order arrival: order is by time, not by slice position.
+        assert!(is_escalated(&[status("s", 5, FinStatus::Escalated), status("a", 2, FinStatus::AwaitingUserReply)]));
+        assert!(!is_escalated(&[status("s", 2, FinStatus::Escalated), status("a", 5, FinStatus::AwaitingUserReply)]));
+        assert!(is_escalated(&[replied("r", 3, "bye", Some(FinStatus::Escalated))]));
+        assert!(!is_escalated(&[status("s", 2, FinStatus::Escalated), replied("r", 3, "hi", None), replied("q", 4, "yo", Some(FinStatus::AwaitingUserReply))]));
     }
 
     fn user(id: &str, at: u64, text: &str) -> FinEvent {

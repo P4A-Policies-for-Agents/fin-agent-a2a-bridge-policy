@@ -71,13 +71,33 @@ sanitizer the Agent Card applies (`[A-Za-z0-9_-]{1,64}`). Anything else is `Inva
   response body is not interpreted. An escalation without a task is always a conversation-mode
   task. The user id is always present at this point (a request without identity is rejected
   earlier as `InvalidParams`).
+- **Escalating without a task (identity and retry):** Fin picks the conversation, so the
+  task is tracked under the `conversation_id` of Fin's ack, which is REQUIRED (missing, empty
+  or not a string is `Upstream` "Fin returned an invalid response", and nothing is stored).
+  The minted id (hash of user and `messageId`) is only the retry key. Before the Fin call the
+  replica claims it in `pod:{r}:esc:{minted}` (`StoreMode::Absent`, own key only, no deletes):
+  `Claimed` while the call runs, `Done` with Fin's id and the claim time afterwards, `Failed`
+  when the call, the rate guard or the ack check fails (the release is a plain put, so a retry
+  can proceed). A retry finds `Done` on any replica and returns the same task with no second
+  Fin call; a retry while another call is in flight gets `Upstream` ("already in progress").
+  A `Claimed` record older than 30 s is treated as abandoned (replica died) and may be
+  re-claimed. Known gap: if Fin accepted the escalation but the ack was unusable, or the
+  replica died before writing `Done`, a retry escalates again; the alternative (blocking
+  retries) would strand the caller. The header, user message and escalated status are written
+  idempotently from the claim (existing header, deterministic event ids), so a retry also
+  repairs a task whose bookkeeping was cut short.
+- **Escalating an already escalated task:** an idempotent no-op. When the task's latest
+  status is `escalated` (from a previous escalate or Fin's webhook), the current task is
+  returned and Fin is not called again; a later `awaiting_user_reply` status re-enables it.
 - **Procedures:** the path is built in one place (`fin::client::procedure_run_path`).
   **Unverified:** `/fin/procedures/{id}/run` is assumed from the capabilities listing shape;
   the probed workspace had no procedures. `/fin/escalate` is live-verified as `POST`; its body
   shape (`conversation_id` or `user`, plus the caller's message text as `context`) is not.
 - **`stateless-ask`:** the one-shot task never reports `INPUT_REQUIRED`. When Fin ends on
   `awaiting_user_reply`, the task completes (`COMPLETED`) with the text so far. This is applied
-  in the fold, so `GetTask`, the wait loop and push bodies agree.
+  in the fold, so `GetTask`, the wait loop and push bodies agree. The override acts on the folded state, so it
+  also turns an `escalated` status into `COMPLETED` in stateless mode when `escalatedState`
+  is `input-required`; with `failed` the task stays `FAILED`.
 
 ## State: event-sourced, per-replica append-only keys
 
@@ -85,7 +105,8 @@ sanitizer the Agent Card applies (`[A-Za-z0-9_-]{1,64}`). Anything else is `Inva
 - **Each replica writes only its own keys; nothing is ever deleted** (deletion is a
   tombstone flag): `pod:{r}:ev:{conversation_id}` (event list, appended under local CAS
   retry), `pod:{r}:task:{task_id}` (immutable header, `StoreMode::Absent`),
-  `pod:{r}:push:{task_id}` (push configs), `pod:{r}:user:{user_id}` (task index).
+  `pod:{r}:push:{task_id}` (push configs), `pod:{r}:user:{user_id}` (task index),
+  `pod:{r}:esc:{minted}` (user-escalate claim and alias).
 - **Task = pure fold** of all replicas' events for the conversation, ordered by
   `created_at_ms`, de-duplicated by event id. Reads fan out over the registry. A webhook
   needs only `conversation_id` (which is the task id), which removes the
