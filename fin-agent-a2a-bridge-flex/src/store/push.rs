@@ -13,14 +13,26 @@ use super::registry::{Store, StoreError};
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PushRecord {
     pub config_id: String,
-    /// The config payload (`Null` on a tombstone written for a config this replica never held).
+    /// The config payload (`Null` on every tombstone).
     pub payload: serde_json::Value,
     pub deleted: bool,
     pub updated_at_ms: u64,
 }
 
+/// Records (live and tombstones) one replica keeps per task. Bounds the key's size: the
+/// oldest prunable records are dropped first, see [`write`].
+pub const MAX_RECORDS_PER_REPLICA: usize = 20;
+
 fn push_key<S: DataStorage>(store: &Store<'_, S>, replica: &str, task_id: &str) -> String {
     store.key(replica, &format!("push:{task_id}"))
+}
+
+/// Outcome of [`upsert`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upserted {
+    Stored,
+    /// This replica's record list is full of records that cannot be pruned; nothing written.
+    NoRoom,
 }
 
 /// Writes (or replaces) a config in this replica's list, stamped strictly after any previous
@@ -31,51 +43,105 @@ pub async fn upsert<S: DataStorage>(
     config_id: &str,
     payload: serde_json::Value,
     now_ms: u64,
-) -> Result<(), StoreError> {
-    write(store, task_id, config_id, Some(payload), now_ms).await
+) -> Result<Upserted, StoreError> {
+    let others = other_records(store, task_id).await;
+    let stored = write(store, task_id, config_id, Some(payload), now_ms, &others).await?;
+    Ok(if stored { Upserted::Stored } else { Upserted::NoRoom })
 }
 
-/// Marks a config deleted. Always writes a record on this replica, even if the config lives
-/// on another one, so the tombstone out-ranks it by timestamp at read time.
+/// Marks a config deleted. Writes only when a live config with that id exists (on any
+/// replica); returns whether it did. The tombstone is written on this replica, even if the
+/// config lives on another one, so it out-ranks it by timestamp at read time. It keeps only
+/// the id and the flag: the payload (url, token, credentials) is dropped.
 pub async fn tombstone<S: DataStorage>(
     store: &Store<'_, S>,
     task_id: &str,
     config_id: &str,
     now_ms: u64,
-) -> Result<(), StoreError> {
-    write(store, task_id, config_id, None, now_ms).await
+) -> Result<bool, StoreError> {
+    if get(store, task_id, config_id).await.is_none() {
+        return Ok(false);
+    }
+    let others = other_records(store, task_id).await;
+    write(store, task_id, config_id, None, now_ms, &others).await
 }
 
+/// Raw records of every other replica, used to decide which of ours may be pruned.
+async fn other_records<S: DataStorage>(store: &Store<'_, S>, task_id: &str) -> Vec<PushRecord> {
+    let mut out = Vec::new();
+    for r in store.replicas().await {
+        if r == store.replica_id {
+            continue;
+        }
+        if let Some(records) = store.get_lenient::<Vec<PushRecord>>(&push_key(store, &r, task_id)).await {
+            out.extend(records);
+        }
+    }
+    out
+}
+
+/// Whether dropping `rec` from this replica's list leaves every config's resolved state
+/// unchanged. A tombstone is load-bearing while another replica still holds a live record
+/// of that id it out-ranks; a live record is dead weight once another replica's tombstone
+/// out-ranks it.
+fn prunable(rec: &PushRecord, others: &[PushRecord]) -> bool {
+    let same = others.iter().filter(|o| o.config_id == rec.config_id);
+    if rec.deleted {
+        !same.clone().any(|o| !o.deleted && o.updated_at_ms <= rec.updated_at_ms)
+    } else {
+        same.clone().any(|o| o.deleted && o.updated_at_ms >= rec.updated_at_ms)
+    }
+}
+
+/// Drops prunable records, oldest tombstones first, then dead live records, until the list
+/// fits [`MAX_RECORDS_PER_REPLICA`] (never the record just written).
+fn prune(list: &mut Vec<PushRecord>, keep: &str, others: &[PushRecord]) {
+    for tombstones in [true, false] {
+        while list.len() > MAX_RECORDS_PER_REPLICA {
+            let oldest = list
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.deleted == tombstones && r.config_id != keep && prunable(r, others))
+                .min_by_key(|(_, r)| r.updated_at_ms)
+                .map(|(i, _)| i);
+            match oldest {
+                Some(i) => {
+                    list.remove(i);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+/// Applies the write and prunes. A config write that still does not fit is refused
+/// (`Ok(false)`); a tombstone is always kept, since dropping it could revive a config, and
+/// load-bearing tombstones are bounded by the live configs other replicas hold.
 async fn write<S: DataStorage>(
     store: &Store<'_, S>,
     task_id: &str,
     config_id: &str,
     payload: Option<serde_json::Value>,
     now_ms: u64,
-) -> Result<(), StoreError> {
+    others: &[PushRecord],
+) -> Result<bool, StoreError> {
     let key = push_key(store, &store.replica_id, task_id);
     store
         .modify::<Vec<PushRecord>, _>(&key, |list| {
             let deleted = payload.is_none();
+            let payload = payload.clone().unwrap_or(serde_json::Value::Null);
             match list.iter_mut().find(|r| r.config_id == config_id) {
                 Some(rec) => {
                     rec.updated_at_ms = now_ms.max(rec.updated_at_ms.saturating_add(1));
                     rec.deleted = deleted;
-                    if let Some(p) = &payload {
-                        rec.payload = p.clone();
-                    }
+                    rec.payload = payload;
                 }
-                None => list.push(PushRecord {
-                    config_id: config_id.to_string(),
-                    payload: payload.clone().unwrap_or(serde_json::Value::Null),
-                    deleted,
-                    updated_at_ms: now_ms,
-                }),
+                None => list.push(PushRecord { config_id: config_id.to_string(), payload, deleted, updated_at_ms: now_ms }),
             }
-            true
+            prune(list, config_id, others);
+            deleted || list.len() <= MAX_RECORDS_PER_REPLICA
         })
-        .await?;
-    Ok(())
+        .await
 }
 
 /// Resolved view of all configs of a task (live ones only), ordered by config id.
@@ -109,6 +175,12 @@ pub async fn get<S: DataStorage>(
     config_id: &str,
 ) -> Option<PushRecord> {
     list(store, task_id).await.into_iter().find(|r| r.config_id == config_id)
+}
+
+/// This replica's raw records for a task (test inspection only).
+#[cfg(test)]
+pub async fn own_records<S: DataStorage>(store: &Store<'_, S>, task_id: &str) -> Vec<PushRecord> {
+    store.get_lenient(&push_key(store, &store.replica_id, task_id)).await.unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -34,8 +34,10 @@ use crate::{fold, ssrf, Ctx};
 
 /// Live configs a task may hold.
 pub const MAX_CONFIGS_PER_TASK: usize = 5;
+// Each replica keeps at most 4x the live cap in records (live + tombstones) per task.
+const _: () = assert!(records::MAX_RECORDS_PER_REPLICA == 4 * MAX_CONFIGS_PER_TASK);
 /// Upper bound on one push POST.
-pub const PUSH_TIMEOUT: Duration = Duration::from_secs(5);
+pub const PUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// Header carrying the client's verification token on every push.
 pub const NOTIFICATION_TOKEN_HEADER: &str = "X-A2A-Notification-Token";
 
@@ -197,10 +199,13 @@ pub async fn create_config<S: DataStorage>(
         return Err(invalid("too many push notification configs for this task"));
     }
     let payload = serde_json::to_value(&config).map_err(|_| A2aError::Internal("internal error".into()))?;
-    records::upsert(store, task_id, &config.id, payload, now_ms).await.map_err(|e| {
+    let stored = records::upsert(store, task_id, &config.id, payload, now_ms).await.map_err(|e| {
         logger::warn!("{LOG} push config not stored: {e}");
         A2aError::Internal("temporarily unavailable".into())
     })?;
+    if stored == records::Upserted::NoRoom {
+        return Err(invalid("too many push notification records for this task"));
+    }
     Ok(config.public_view())
 }
 
@@ -238,7 +243,8 @@ pub async fn list_configs<S: DataStorage>(
     Ok(json!({"configs": configs, "nextPageToken": ""}))
 }
 
-/// Tombstones a config. Idempotent: an unknown or already deleted id also succeeds.
+/// Tombstones a config. Idempotent: an unknown or already deleted id also succeeds, and
+/// writes nothing.
 pub async fn delete_config<S: DataStorage>(
     store: &Store<'_, S>,
     user: &str,
@@ -342,18 +348,6 @@ fn start<S: DataStorage>(
             }
         }
     })
-}
-
-/// Sends one push (a `StreamResponse` status update for `task`) to `config` with
-/// `Authorization: Bearer <credentials>` and/or `X-A2A-Notification-Token` as configured.
-/// Returns whether the receiver answered 2xx; the outcome is only logged by callers.
-#[allow(dead_code)] // Single-config entry point; `notify` fans out through `start`.
-pub async fn deliver<S: DataStorage>(ctx: &Ctx<'_, S>, task: &Task, config: &PushConfig) -> bool {
-    let Some(body) = push_body(task) else { return false };
-    match start(ctx, &task.id, &body, config) {
-        Some(outcome) => outcome.await,
-        None => false,
-    }
 }
 
 /// Sends one push per live config of the task, after a first-seen webhook event.
@@ -463,6 +457,67 @@ mod tests {
         assert!(block_on(delete_config(&store, "alice", Some("t1"), Some("c1"), 300)).is_ok());
         assert!(block_on(delete_config(&store, "alice", Some("t1"), Some("nope"), 300)).is_ok());
         assert_eq!(fake.deletes.get(), 0);
+    }
+
+    #[test]
+    fn delete_unknown_id_writes_nothing() {
+        let fake = FakeStorage::default();
+        let store = store_with_task(&fake);
+        create(&store, "alice", &full_params("c1")).expect("create");
+        let before = fake.writes.borrow().len();
+        let r = block_on(delete_config(&store, "alice", Some("t1"), Some("nope"), 200)).expect("delete");
+        assert_eq!(r, json!({}));
+        assert_eq!(fake.writes.borrow().len(), before, "an unknown id must not write a tombstone");
+        assert_eq!(block_on(records::own_records(&store, "t1")).len(), 1);
+    }
+
+    #[test]
+    fn tombstone_clears_secrets() {
+        let fake = FakeStorage::default();
+        let store = store_with_task(&fake);
+        create(&store, "alice", &full_params("c1")).expect("create");
+        block_on(delete_config(&store, "alice", Some("t1"), Some("c1"), 200)).expect("delete");
+        let own = block_on(records::own_records(&store, "t1"));
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].config_id, "c1");
+        assert!(own[0].deleted);
+        assert_eq!(own[0].payload, Value::Null, "tombstone keeps no url, token or credentials");
+    }
+
+    #[test]
+    fn tombstone_growth_is_bounded() {
+        let fake = FakeStorage::default();
+        let store = store_with_task(&fake);
+        for i in 0..100u64 {
+            let params = json!({"id": format!("c{i}"), "url": "https://hooks.example.com/x"});
+            block_on(create_config(&store, "alice", &allowed(), Some("t1"), &params, 100 + 2 * i)).expect("create");
+            block_on(delete_config(&store, "alice", Some("t1"), Some(&format!("c{i}")), 101 + 2 * i)).expect("delete");
+            let own = block_on(records::own_records(&store, "t1"));
+            assert!(own.len() <= records::MAX_RECORDS_PER_REPLICA, "{} records after round {i}", own.len());
+        }
+        let params = json!({"id": "last", "url": "https://hooks.example.com/x"});
+        block_on(create_config(&store, "alice", &allowed(), Some("t1"), &params, 1_000)).expect("create after churn");
+    }
+
+    #[test]
+    fn create_rejected_when_record_cap_reached() {
+        let fake = FakeStorage::default();
+        let a = store_with_task(&fake);
+        let b = Store::new(&fake, "b");
+        block_on(async {
+            a.register_replica().await.expect("register a");
+            b.register_replica().await.expect("register b");
+            // Configs held by replica b, all deleted through replica a: a's tombstones still
+            // hide b's live-looking records, so none of them may be pruned.
+            for i in 0..records::MAX_RECORDS_PER_REPLICA {
+                records::upsert(&b, "t1", &format!("x{i}"), json!({"url": "https://hooks.example.com/x"}), 10).await.expect("upsert");
+                delete_config(&a, "alice", Some("t1"), Some(&format!("x{i}")), 20).await.expect("delete");
+            }
+        });
+        let msg = invalid_msg(create(&a, "alice", &full_params("c1")));
+        assert_eq!(msg, "too many push notification records for this task");
+        assert!(block_on(records::get(&a, "t1", "c1")).is_none());
+        assert_eq!(block_on(records::own_records(&a, "t1")).len(), records::MAX_RECORDS_PER_REPLICA);
     }
 
     #[test]

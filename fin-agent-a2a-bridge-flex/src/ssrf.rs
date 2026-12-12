@@ -10,7 +10,8 @@
 //!   other local-only names (`*.local`, `*.internal`, `*.localdomain`, `*.home.arpa`) are refused.
 //! - IP literals are refused when they fall in a non-public range (loopback, private, link-local
 //!   including the cloud metadata address, CGNAT, unspecified, multicast, documentation and
-//!   benchmarking ranges, IPv6 unique-local, and IPv6 forms that embed a refused IPv4 address).
+//!   benchmarking ranges, IPv6 unique-local, IPv6 forms that embed a refused IPv4 address, and
+//!   the IPv4-translated ::ffff:0:0:0/96 and local-use NAT64 64:ff9b:1::/48 ranges outright).
 //!   Any numeric host that is not a canonical dotted quad (decimal, octal, hex or short forms such
 //!   as `2130706433`, `0177.0.0.1`, `0x7f.1`, `127.1`) is refused outright.
 //! - A port other than 443 is accepted only when that exact `host:port` is allow-listed.
@@ -244,7 +245,13 @@ fn blocked_v4(addr: Ipv4Addr) -> bool {
 fn blocked_v6(addr: Ipv6Addr) -> bool {
     let seg = addr.segments();
     if let Some(v4) = addr.to_ipv4_mapped() {
-        return blocked_v4(v4); // ::ffff:0:0/96
+        return blocked_v4(v4); // IPv4-mapped ::ffff:0:0/96
+    }
+    if seg[..4].iter().all(|s| *s == 0) && seg[4] == 0xffff && seg[5] == 0 {
+        return true; // IPv4-translated ::ffff:0:0:0/96 (RFC 2765), never a public destination
+    }
+    if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1 {
+        return true; // local-use NAT64 64:ff9b:1::/48 (RFC 8215)
     }
     let embedded = |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
     if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2..6].iter().all(|s| *s == 0) {
@@ -326,6 +333,13 @@ mod tests {
             "https://[::ffff:10.0.0.1]/a2a",
             "https://[::127.0.0.1]/a2a",
             "https://[64:ff9b::7f00:1]/a2a",
+            // IPv4-translated (::ffff:0:0:0/96) and local-use NAT64 (64:ff9b:1::/48): refused
+            // whatever the embedded address.
+            "https://[::ffff:0:7f00:1]/a2a",
+            "https://[::ffff:0:808:808]/a2a",
+            "https://[64:ff9b:1::7f00:1]/a2a",
+            "https://[64:ff9b:1::808:808]/a2a",
+            "https://[64:ff9b:1:ffff::1]/a2a",
             "https://[fe80::1%25eth0]/a2a",
             "https://::1/a2a",
             // Malformed or hostile

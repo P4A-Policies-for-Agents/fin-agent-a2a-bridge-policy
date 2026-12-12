@@ -92,8 +92,19 @@ register a cluster for a host it first sees in a request. So:
 
 Methods (both bindings): Create, Get, List, Delete. Configs follow task ownership (another
 user's task, an unknown task, or an unknown config id is `TaskNotFound`). At most 5 live
-configs per task; a Create with an existing id replaces it. Delete writes a tombstone and
-is idempotent. `authentication.scheme` must be `Bearer`.
+configs per task; a Create with an existing id replaces it. Delete writes a tombstone only
+when a live config with that id exists, and the tombstone keeps only the id and the deleted
+flag (url, token and credentials are dropped). Deleting an unknown or already deleted id
+returns `{}` and writes nothing. `authentication.scheme` must be `Bearer`.
+
+**Bounded records.** Each replica keeps at most 20 records (4 x the live cap, live and
+tombstones together) per task in `pod:{r}:push:{task_id}`. On every write it drops the
+oldest records whose removal changes no config's resolved state: first tombstones that no
+longer hide a live record on another replica, then local records already out-ranked by
+another replica's tombstone. A tombstone that still hides another replica's config is never
+dropped. If a Create still does not fit, it fails with InvalidParams `too many push
+notification records for this task` (fixed text); this needs many configs created on one
+replica and deleted through another.
 
 **Secrets are write-only.** `token` and `authentication.credentials` are stored (for
 delivery) but never returned: Get, List and the Create response omit them and keep only
@@ -102,7 +113,7 @@ delivery) but never returned: Get, List and the Create response omit them and ke
 **Delivery.** For each event first seen on this replica, every live config of the task
 gets one `POST` of a `StreamResponse` with the task's current `statusUpdate`, with
 `Authorization: Bearer <credentials>` and/or `X-A2A-Notification-Token: <token>`. All pushes
-start before any is awaited; each has a 5 s timeout. Failures are logged with the task id,
+start before any is awaited; each has a 2 s timeout. Failures are logged with the task id,
 config id and a failure class only (never the URL, whose query may hold secrets, the token,
 or a body). The URL is re-checked against the current allow-list at delivery.
 
@@ -113,7 +124,8 @@ or a body). The URL is re-checked against the current allow-list at delivery.
 loopback, private (10/8, 172.16/12, 192.168/16), link-local (169.254/16 incl. the cloud
 metadata address, fe80::/10), CGNAT (100.64/10), unspecified, multicast, broadcast,
 documentation and benchmarking ranges, unique-local fc00::/7, and IPv6 forms that embed a
-refused IPv4 address (IPv4-mapped, IPv4-compatible, NAT64, 6to4); any numeric host that is
+refused IPv4 address (IPv4-mapped, IPv4-compatible, NAT64 64:ff9b::/96, 6to4), the
+IPv4-translated ::ffff:0:0:0/96 and local-use NAT64 64:ff9b:1::/48 ranges outright; any numeric host that is
 not a canonical dotted quad (decimal, octal, hex, short forms) is refused; a port other than
 443 only when that `host:port` is allow-listed.
 
@@ -124,7 +136,7 @@ DNS you control or trust; the gateway's own egress controls are the backstop.
 
 **Other limits.** Dedupe is per replica, so a Fin redelivery that lands on a different
 replica pushes again; receivers should treat pushes as idempotent. Push delivery runs
-before the webhook reply, adding up to one push timeout to it. Push secrets sit in the task
+before the webhook reply, adding up to one push timeout (2 s) to it. Push secrets sit in the task
 store like other task data (not separately encrypted).
 
 ## Configuration
