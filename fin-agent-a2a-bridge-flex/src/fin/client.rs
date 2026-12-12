@@ -37,7 +37,6 @@ pub enum FinError {
     BadResponse(&'static str),
     /// A request could not be built from caller-supplied input (e.g. an invalid procedure id).
     /// Call sites map this to `A2aError::InvalidParams` themselves; see [`FinError::to_a2a`].
-    #[allow(dead_code)] // TODO(Task 12): remove once skills routing uses it.
     InvalidInput(&'static str),
 }
 
@@ -97,8 +96,17 @@ pub fn ask_request(conversation_id: &str, user_id: &str, text: &str, now_ms: u64
     turn("/fin/ask", conversation_id, user_id, text, now_ms, response_format)
 }
 
+/// Path of the procedure run endpoint. The ONE place the path is built.
+///
+/// UNVERIFIED against live Fin: `/fin/procedures/{id}/run` is the shape the capabilities
+/// listing and the Fin docs imply, but the probed workspace had no procedures, so no run
+/// call has been seen to succeed. The card parser (`fin::capabilities`) reads ids back from
+/// the same shape.
+pub fn procedure_run_path(procedure_id: &str) -> String {
+    format!("/fin/procedures/{}/run", encode_segment(procedure_id))
+}
+
 /// `message` is optional for procedures; Fin ignores `author` there.
-#[allow(dead_code)] // TODO(Task 12): remove once skills routing uses it.
 pub fn procedure_request(procedure_id: &str, conversation_id: &str, user_id: &str, text: Option<&str>) -> Result<FinRequest, FinError> {
     // Empty ids would yield `//run`; "." / ".." are dot-segments a normalizing receiver
     // would resolve away.
@@ -109,18 +117,16 @@ pub fn procedure_request(procedure_id: &str, conversation_id: &str, user_id: &st
     if let (Some(t), Some(obj)) = (text, body.as_object_mut()) {
         obj.insert("message".to_string(), json!({ "author": "user", "body": t }));
     }
-    Ok(FinRequest { path: format!("/fin/procedures/{}/run", encode_segment(procedure_id)), body: body.to_string() })
+    Ok(FinRequest { path: procedure_run_path(procedure_id), body: body.to_string() })
 }
 
 /// Fin accepts exactly one of `conversation_id` or `user` on escalate.
-#[allow(dead_code)] // TODO(Task 12): remove once skills routing uses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscalateTarget<'a> {
     Conversation(&'a str),
     User(&'a str),
 }
 
-#[allow(dead_code)] // TODO(Task 12): remove once skills routing uses it.
 pub fn escalate_request(target: EscalateTarget<'_>, context: Option<&str>) -> FinRequest {
     let mut body = match target {
         EscalateTarget::Conversation(c) => json!({ "conversation_id": c }),
@@ -132,7 +138,7 @@ pub fn escalate_request(target: EscalateTarget<'_>, context: Option<&str>) -> Fi
     FinRequest { path: "/fin/escalate".to_string(), body: body.to_string() }
 }
 
-#[allow(dead_code)] // TODO(Task 12): remove once skills routing uses it.
+#[allow(dead_code)] // `/fin/csat` is not exposed as an A2A skill (out of scope).
 pub fn csat_request(conversation_id: &str, rating: &str, remark: Option<&str>) -> FinRequest {
     let mut body = json!({ "conversation_id": conversation_id, "rating": rating });
     if let (Some(r), Some(obj)) = (remark, body.as_object_mut()) {
@@ -147,7 +153,6 @@ pub fn capabilities_request(user_id: &str) -> FinRequest {
     FinRequest { path: "/fin/capabilities".to_string(), body: json!({ "user": { "id": user_id } }).to_string() }
 }
 
-#[allow(dead_code)] // TODO(Task 12): remove once skills routing uses it.
 /// Percent-encode one path segment (RFC 3986 unreserved characters pass through).
 fn encode_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -348,6 +353,31 @@ mod tests {
         }
         assert_eq!(procedure_request("proc_123", "c", "u", None).unwrap().path, "/fin/procedures/proc_123/run");
         assert_eq!(procedure_request("a.b", "c", "u", None).unwrap().path, "/fin/procedures/a.b/run");
+    }
+
+    #[test]
+    fn procedure_builder_path_is_single_source() {
+        use crate::fin::capabilities::{parse_procedures, procedure_from_skill, procedure_skill_id};
+        // The card advertises the procedures it parsed from the capabilities endpoint ...
+        let payload = json!({"capabilities": [
+            {"name": "A", "description": "d", "endpoint": "/fin/procedures/refund_1-A/run"},
+            {"name": "B", "description": "d", "endpoint": "/fin/procedures/b/run"},
+        ]});
+        for p in parse_procedures(payload.to_string().as_bytes()).unwrap() {
+            // ... under skill ids that map back through the same sanitizer ...
+            let skill = procedure_skill_id(&p.id);
+            assert_eq!(procedure_from_skill(&skill), Some(p.id.as_str()));
+            // ... to the request path, which is exactly the endpoint the listing named.
+            let req = procedure_request(procedure_from_skill(&skill).unwrap(), "c", "u", None).unwrap();
+            assert_eq!(req.path, procedure_run_path(&p.id));
+            assert_eq!(req.path, format!("/fin/procedures/{}/run", p.id));
+        }
+        // What the card would never advertise is not accepted as a skill either.
+        for bad in ["run_procedure_", "run_procedure_..", "run_procedure_a/b", "run_procedure_a b", "ask", "run_procedure"] {
+            assert_eq!(procedure_from_skill(bad), None, "{bad}");
+        }
+        assert_eq!(procedure_from_skill(&procedure_skill_id(&"x".repeat(64))).map(str::len), Some(64));
+        assert_eq!(procedure_from_skill(&procedure_skill_id(&"x".repeat(65))), None);
     }
 
     #[test]

@@ -87,7 +87,9 @@ mod pipeline {
                 assert_eq!(header(&req, "Intercom-Version"), Some("2.18"));
                 let path = req.header(":path").unwrap_or_default().to_string();
                 let body: Value = serde_json::from_slice(req.body()).unwrap_or(Value::Null);
-                if !body.is_null() {
+                // Fin takes exactly one of conversation_id or user on escalate; every other call carries user.id.
+                let by_conversation = path == "/fin/escalate" && body.get("conversation_id").is_some();
+                if !body.is_null() && !by_conversation {
                     assert!(body["user"]["id"].is_string(), "user.id missing in {body}");
                 }
                 seen.borrow_mut().push((path.clone(), body.clone()));
@@ -1137,5 +1139,198 @@ mod pipeline {
         assert_eq!(ids(&alice_again), ["ask", "escalate", "run_procedure_alice_proc"]);
         let public = get_card(&mut t).to_string();
         assert!(!public.contains("alice_proc") && !public.contains("bob_proc"));
+    }
+
+    // ---- Skills routing (Task 12) --------------------------------------------------------
+    // All of these run on LOCAL storage (test-build `open_storage`), like the other
+    // SendMessage pipeline tests; remote-storage behavior is Task 13's gate. The ownership
+    // rule itself (`owned_header`) is covered against FakeStorage in `handlers`/`store`.
+
+    /// SendMessage params with `message.metadata.skillId` set when `skill` is `Some`.
+    fn skill_params(message_id: &str, task_id: Option<&str>, skill: Option<Value>) -> Value {
+        let mut p = send_params(message_id, task_id, true);
+        if let Some(s) = skill {
+            p["message"]["metadata"] = json!({ "skillId": s });
+        }
+        p
+    }
+
+    fn send_skill(t: &mut UnitTest, user: &str, message_id: &str, task_id: Option<&str>, skill: &str) -> UnitHttpResponse {
+        t.request(rpc_as(Some(user), "SendMessage", skill_params(message_id, task_id, Some(json!(skill)))))
+    }
+
+    /// The Fin calls whose path is not the one `start_task` makes.
+    fn calls_to(calls: &Calls, path: &str) -> Vec<Value> {
+        calls.borrow().iter().filter(|(p, _)| p == path).map(|(_, b)| b.clone()).collect()
+    }
+
+    fn await_input(t: &mut UnitTest, id: &str) {
+        inject(t, id, 1_000, status_event(FinStatus::AwaitingUserReply));
+        t.sleep(Duration::from_secs(5));
+    }
+
+    #[test]
+    fn procedure_skill_hits_run_endpoint() {
+        let (mut t, calls) = tester(json!({}));
+        // New task: a minted conversation, the run endpoint, the caller's user id.
+        let r = send_skill(&mut t, "alice", "m1", None, "run_procedure_refund-1_A");
+        let task = body(&r)["result"]["task"].clone();
+        assert_eq!(state_of(&task), "TASK_STATE_WORKING");
+        let id = task["id"].as_str().unwrap().to_string();
+        {
+            let calls = calls.borrow();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "/fin/procedures/refund-1_A/run");
+            assert_eq!(calls[0].1["conversation_id"], id.as_str());
+            assert_eq!(calls[0].1["user"]["id"], "alice");
+            assert_eq!(calls[0].1["message"]["body"], "Where is my order?");
+        }
+        // Existing INPUT_REQUIRED task: the run goes to that conversation.
+        let (mut t, calls) = tester(json!({}));
+        let id = start_task(&mut t, "m0");
+        await_input(&mut t, &id);
+        let r = send_skill(&mut t, "alice", "m1", Some(&id), "run_procedure_p9");
+        assert_eq!(body(&r)["result"]["task"]["id"], id.as_str());
+        let runs = calls_to(&calls, "/fin/procedures/p9/run");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["conversation_id"], id.as_str());
+        assert!(calls_to(&calls, "/fin/reply").is_empty(), "a procedure run is not a reply");
+    }
+
+    #[test]
+    fn escalate_with_task_uses_conversation_id() {
+        let (mut t, calls) = tester(json!({}));
+        let id = start_task(&mut t, "m0");
+        let r = send_skill(&mut t, "alice", "m1", Some(&id), "escalate");
+        let task = body(&r)["result"]["task"].clone();
+        assert_eq!(task["id"], id.as_str());
+        let esc = calls_to(&calls, "/fin/escalate");
+        assert_eq!(esc.len(), 1);
+        assert_eq!(esc[0]["conversation_id"], id.as_str());
+        assert!(esc[0].get("user").is_none(), "exactly one of conversation_id or user: {}", esc[0]);
+        assert_eq!(calls.borrow().len(), 2, "start + escalate, nothing else");
+    }
+
+    #[test]
+    fn escalate_without_task_uses_user() {
+        let (mut t, calls) = tester(json!({}));
+        let r = send_skill(&mut t, "alice", "m1", None, "escalate");
+        let task = body(&r)["result"]["task"].clone();
+        let esc = calls_to(&calls, "/fin/escalate");
+        assert_eq!(esc.len(), 1);
+        assert_eq!(esc[0]["user"]["id"], "alice");
+        assert!(esc[0].get("conversation_id").is_none(), "{}", esc[0]);
+        // The escalation is a task of the caller, and only of the caller.
+        let id = task["id"].as_str().unwrap();
+        let get = t.request(rpc("GetTask", json!({"id": id})));
+        assert_eq!(state_of(&body(&get)["result"]), "TASK_STATE_INPUT_REQUIRED");
+        let other = t.request(rpc_as(Some("bob"), "GetTask", json!({"id": id})));
+        assert_eq!(rpc_error_code(&other), -32001);
+        // A retry of the same message reuses the task and does not escalate twice.
+        send_skill(&mut t, "alice", "m1", None, "escalate");
+        assert_eq!(calls_to(&calls, "/fin/escalate").len(), 1);
+    }
+
+    #[test]
+    fn escalated_response_maps_per_config() {
+        for (cfg, want) in [("input-required", "TASK_STATE_INPUT_REQUIRED"), ("failed", "TASK_STATE_FAILED")] {
+            // Without a task.
+            let (mut t, _) = tester(json!({"escalatedState": cfg}));
+            let r = send_skill(&mut t, "alice", "m1", None, "escalate");
+            assert_eq!(state_of(&body(&r)["result"]["task"]), want, "no task, {cfg}");
+            // With a task, and the state sticks on GetTask.
+            let (mut t, _) = tester(json!({"escalatedState": cfg}));
+            let id = start_task(&mut t, "m0");
+            let r = send_skill(&mut t, "alice", "m1", Some(&id), "escalate");
+            assert_eq!(state_of(&body(&r)["result"]["task"]), want, "task, {cfg}");
+            let get = t.request(rpc("GetTask", json!({"id": id})));
+            assert_eq!(state_of(&body(&get)["result"]), want, "GetTask, {cfg}");
+        }
+    }
+
+    #[test]
+    fn unknown_skill_invalid_params() {
+        let (mut t, calls) = tester(json!({}));
+        for skill in [json!("bogus"), json!("ASK"), json!("run_procedure"), json!(""), json!(5), json!({"id": "ask"})] {
+            let r = t.request(rpc_as(Some("alice"), "SendMessage", skill_params("m1", None, Some(skill.clone()))));
+            assert_eq!(rpc_error_code(&r), -32602, "{skill}");
+            let text = body(&r).to_string();
+            assert!(!text.contains("bogus"), "the message is fixed and does not echo the skill: {text}");
+        }
+        assert!(calls.borrow().is_empty(), "no Fin call for a rejected skill");
+        // HTTP+JSON binding: a plain 400.
+        let req = rest("POST", "/message:send", "alice", Some(skill_params("m1", None, Some(json!("bogus")))));
+        assert_eq!(t.request(req).status_code(), 400);
+        // Missing skillId and the explicit `ask` both route to the conversation start.
+        t.request(rpc("SendMessage", send_params("m2", None, true)));
+        send_skill(&mut t, "alice", "m3", None, "ask");
+        assert_eq!(calls_to(&calls, "/fin/start").len(), 2);
+    }
+
+    #[test]
+    fn procedure_id_invalid_chars_invalid_params() {
+        let (mut t, calls) = tester(json!({}));
+        let long = "x".repeat(65);
+        for tail in ["", ".", "..", "a/b", "a b", "a%2Fb", "a.b", "../x", &long, "é", "a\nb"] {
+            let skill = format!("run_procedure_{tail}");
+            let r = send_skill(&mut t, "alice", "m1", None, &skill);
+            assert_eq!(rpc_error_code(&r), -32602, "{skill:?}");
+        }
+        assert!(calls.borrow().is_empty(), "no Fin call for a rejected procedure id");
+        // The cap is inclusive: 64 characters work.
+        let ok = format!("run_procedure_{}", "x".repeat(64));
+        let r = send_skill(&mut t, "alice", "m1", None, &ok);
+        assert_eq!(state_of(&body(&r)["result"]["task"]), "TASK_STATE_WORKING");
+    }
+
+    #[test]
+    fn escalate_non_owner_task_not_found() {
+        let (mut t, calls) = tester(json!({}));
+        let id = start_task(&mut t, "m0");
+        await_input(&mut t, &id);
+        for skill in ["escalate", "run_procedure_p1", "ask"] {
+            let r = send_skill(&mut t, "bob", "m1", Some(&id), skill);
+            assert_eq!(rpc_error_code(&r), -32001, "{skill}");
+        }
+        let r = send_skill(&mut t, "alice", "m1", Some("no-such-task"), "escalate");
+        assert_eq!(rpc_error_code(&r), -32001);
+        assert_eq!(calls.borrow().len(), 1, "only alice's start reached Fin");
+    }
+
+    #[test]
+    fn stateless_ask_ends_completed_never_input_required() {
+        let (mut t, calls) = tester(json!({"mode": "stateless-ask"}));
+        let id = start_task(&mut t, "m1");
+        assert_eq!(calls.borrow()[0].0, "/fin/ask");
+        // Fin answers and asks for a reply: the one-shot task still completes, with the text.
+        let reply = EventKind::Replied {
+            body: "Which order?".into(),
+            format: "markdown".into(),
+            sources: vec![],
+            status: Some(FinStatus::AwaitingUserReply),
+        };
+        inject(&mut t, &id, 1_000, reply);
+        t.sleep(Duration::from_secs(5));
+        let get = t.request(rpc("GetTask", json!({"id": id})));
+        let task = body(&get)["result"].clone();
+        assert_eq!(state_of(&task), "TASK_STATE_COMPLETED");
+        assert_eq!(task["artifacts"][0]["parts"][0]["text"], "Which order?");
+        // The SendMessage wait loop settles on it too (retry path, no second Fin call).
+        let r = t.request(rpc("SendMessage", send_params("m1", None, false)));
+        assert_eq!(state_of(&body(&r)["result"]["task"]), "TASK_STATE_COMPLETED");
+        assert_eq!(calls.borrow().len(), 1);
+        // A bare status update to awaiting_user_reply (no body) ends the same way.
+        let id2 = start_task(&mut t, "m2");
+        inject(&mut t, &id2, 4_000_000_000_000, status_event(FinStatus::AwaitingUserReply));
+        t.sleep(Duration::from_secs(5));
+        let get = t.request(rpc("GetTask", json!({"id": id2})));
+        assert_eq!(state_of(&body(&get)["result"]), "TASK_STATE_COMPLETED");
+        // Conversation mode keeps INPUT_REQUIRED for the same events.
+        let (mut t, _) = tester(json!({}));
+        let id3 = start_task(&mut t, "m3");
+        inject(&mut t, &id3, 1_000, status_event(FinStatus::AwaitingUserReply));
+        t.sleep(Duration::from_secs(5));
+        let get = t.request(rpc("GetTask", json!({"id": id3})));
+        assert_eq!(state_of(&body(&get)["result"]), "TASK_STATE_INPUT_REQUIRED");
     }
 }

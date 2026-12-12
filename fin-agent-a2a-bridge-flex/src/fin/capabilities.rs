@@ -40,6 +40,20 @@ pub fn is_safe_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_ID_LEN && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+/// Prefix of a procedure skill id on the card and in `message.metadata.skillId`.
+pub const PROCEDURE_SKILL_PREFIX: &str = "run_procedure_";
+
+/// The card's skill id for a Fin procedure id.
+pub fn procedure_skill_id(id: &str) -> String {
+    format!("{PROCEDURE_SKILL_PREFIX}{id}")
+}
+
+/// The Fin procedure id behind a `run_procedure_<id>` skill id, only when `<id>` passes the
+/// same [`is_safe_id`] test the card applies. The inverse of [`procedure_skill_id`].
+pub fn procedure_from_skill(skill_id: &str) -> Option<&str> {
+    skill_id.strip_prefix(PROCEDURE_SKILL_PREFIX).filter(|id| is_safe_id(id))
+}
+
 /// Longest opening tag kept from an existing wrapper.
 const MAX_OPEN_TAG_LEN: usize = 64;
 

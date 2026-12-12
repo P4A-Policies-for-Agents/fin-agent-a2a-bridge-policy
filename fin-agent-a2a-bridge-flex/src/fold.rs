@@ -8,7 +8,7 @@ use crate::a2a::types::{
     TaskStatus, TaskStatusUpdateEvent,
 };
 use crate::civil::format_rfc3339_ms;
-use crate::config::EscalatedState;
+use crate::config::{EscalatedState, Mode};
 use crate::fin::model::{map_status, EventKind, FinEvent, Source};
 use crate::store::TaskHeader;
 
@@ -40,7 +40,8 @@ fn sources_metadata(sources: &[Source]) -> Option<serde_json::Value> {
 /// Folds the header and every known event into the current A2A `Task`.
 ///
 /// Events are sorted by `(created_at_ms, id)` and de-duped by id; slice order is irrelevant.
-/// Events after a terminal state are ignored.
+/// Events after a terminal state are ignored. In `stateless-ask` mode the result is never
+/// INPUT_REQUIRED (it becomes COMPLETED).
 pub fn task(header: &TaskHeader, events: &[FinEvent], escalated: EscalatedState) -> Task {
     let mut sorted: Vec<&FinEvent> = events.iter().collect();
     sorted.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms).then_with(|| a.id.cmp(&b.id)));
@@ -101,6 +102,12 @@ pub fn task(header: &TaskHeader, events: &[FinEvent], escalated: EscalatedState)
             EventKind::CsatRequested => {}
             EventKind::Canceled => state = TaskState::Canceled,
         }
+    }
+
+    // A stateless task is one-shot: it takes no follow-up, so INPUT_REQUIRED would be a
+    // dead end. When Fin waits for a user reply, the task completes with what Fin said.
+    if header.mode == Mode::StatelessAsk && state == TaskState::InputRequired {
+        state = TaskState::Completed;
     }
 
     let message = match state {

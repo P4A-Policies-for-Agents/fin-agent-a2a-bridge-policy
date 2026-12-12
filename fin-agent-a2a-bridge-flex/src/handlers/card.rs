@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::a2a::error::{A2aError, Rendered};
 use crate::config::Settings;
-use crate::fin::capabilities::{parse_procedures, Procedure};
+use crate::fin::capabilities::{parse_procedures, procedure_skill_id, Procedure};
 use crate::fin::client::{call, capabilities_request, FinError};
 use crate::handlers::now_ms;
 use crate::store::card::CardEntry;
@@ -148,7 +148,7 @@ fn build_card(settings: &Settings, url: &str, procedures: &[Procedure]) -> Value
         skill("ask", "Ask Fin", "Ask Fin a support question; follow-up messages continue the conversation.", &["support", "fin"]),
         skill("escalate", "Escalate to a human", "Hand the conversation over to a human support agent.", &["support", "escalation"]),
     ];
-    skills.extend(procedures.iter().map(|p| skill(&format!("run_procedure_{}", p.id), &p.name, &p.description, &["procedure", "fin"])));
+    skills.extend(procedures.iter().map(|p| skill(&procedure_skill_id(&p.id), &p.name, &p.description, &["procedure", "fin"])));
     let interface = |binding: &str| json!({ "url": url, "protocolBinding": binding, "protocolVersion": "1.0" });
     json!({
         "name": "Fin Agent",

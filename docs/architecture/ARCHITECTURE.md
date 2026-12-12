@@ -40,7 +40,7 @@ project: `fin-agent-a2a-bridge-definition` (schema) and `fin-agent-a2a-bridge-fl
 |---|---|
 | `SendMessage`, new task | `/fin/start` (`/fin/ask` when `mode=stateless-ask`); `taskId = contextId = Fin conversation_id` |
 | `SendMessage`, task in `INPUT_REQUIRED` | `/fin/reply`; terminal task is rejected as unsupported |
-| skill = procedure / escalate | `/fin/procedures/{id}/run` / `/fin/escalate`, chosen via `message.metadata.skillId` |
+| skill = procedure / escalate | `/fin/procedures/{id}/run` / `/fin/escalate`, chosen via `message.metadata.skillId`; see [Skills routing](#skills-routing) |
 | blocking vs `returnImmediately` | blocking waits up to `maxBlockMs`, then returns the current task |
 | `SendStreamingMessage`, `SubscribeToTask` | relay or buffered SSE per `streamingMode`; `SubscribeToTask` on a terminal task is unsupported |
 | `GetTask`, `ListTasks`, `CancelTask` | fold stored events; cancel is a local `CANCELED` marker (Fin has no cancel API) |
@@ -50,6 +50,34 @@ project: `fin-agent-a2a-bridge-definition` (schema) and `fin-agent-a2a-bridge-fl
 Status map: `thinking|replying` to `TASK_STATE_WORKING`; `awaiting_user_reply` to
 `TASK_STATE_INPUT_REQUIRED`; `escalated` to `INPUT_REQUIRED` or `FAILED` (config
 `escalatedState`); `resolved|complete` to `TASK_STATE_COMPLETED`.
+
+## Skills routing
+
+`SendMessage` picks the skill from `message.metadata.skillId`. Absent (or null) is `ask`;
+otherwise exactly `ask`, `escalate` or `run_procedure_<id>`, where `<id>` passes the same
+sanitizer the Agent Card applies (`[A-Za-z0-9_-]{1,64}`). Anything else is `InvalidParams`
+(JSON-RPC -32602, HTTP 400) with a fixed message that does not echo the value.
+
+| Skill | With an owned `taskId` | Without a task |
+|---|---|---|
+| `ask` | `/fin/reply` (task must be `INPUT_REQUIRED`) | `/fin/start`, or `/fin/ask` in `stateless-ask` |
+| `run_procedure_<id>` | `/fin/procedures/{id}/run` in that conversation (task must be `INPUT_REQUIRED`) | the same endpoint in a new conversation (minted id, as for `start`) |
+| `escalate` | `/fin/escalate` with `conversation_id` (any non-terminal task) | `/fin/escalate` with the caller's `user.id`; a new task |
+
+- **Ownership:** every skill that names a `taskId` loads it with the caller check; another
+  user's (or an unknown) task is `TaskNotFound`. Stateless tasks accept no follow-up skill.
+- **Escalation state:** a 2xx from `/fin/escalate` records an `escalated` status on the task,
+  so the task shows the state `escalatedState` maps it to (`INPUT_REQUIRED` or `FAILED`). The
+  response body is not interpreted. An escalation without a task is always a conversation-mode
+  task. The user id is always present at this point (a request without identity is rejected
+  earlier as `InvalidParams`).
+- **Procedures:** the path is built in one place (`fin::client::procedure_run_path`).
+  **Unverified:** `/fin/procedures/{id}/run` is assumed from the capabilities listing shape;
+  the probed workspace had no procedures. `/fin/escalate` is live-verified as `POST`; its body
+  shape (`conversation_id` or `user`, plus the caller's message text as `context`) is not.
+- **`stateless-ask`:** the one-shot task never reports `INPUT_REQUIRED`. When Fin ends on
+  `awaiting_user_reply`, the task completes (`COMPLETED`) with the text so far. This is applied
+  in the fold, so `GetTask`, the wait loop and push bodies agree.
 
 ## State: event-sourced, per-replica append-only keys
 

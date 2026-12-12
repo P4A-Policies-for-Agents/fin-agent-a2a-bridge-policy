@@ -1,8 +1,15 @@
 // Copyright 2026 Salesforce, Inc. All rights reserved.
 //! SendMessage (non-streaming). SendStreamingMessage is Task 9.
 //!
-//! A new task starts a Fin conversation (`/fin/start`, or `/fin/ask` in stateless mode);
-//! a message carrying the `taskId` of an INPUT_REQUIRED task continues it (`/fin/reply`).
+//! The skill is chosen by `message.metadata.skillId`: `ask` (the default), `escalate`, or
+//! `run_procedure_<id>`; anything else is `InvalidParams`.
+//!
+//! `ask`: a new task starts a Fin conversation (`/fin/start`, or `/fin/ask` in stateless
+//! mode); a message carrying the `taskId` of an INPUT_REQUIRED task continues it (`/fin/reply`).
+//! `run_procedure_<id>`: runs the procedure in the task's conversation (INPUT_REQUIRED task) or
+//! in a new one. `escalate`: hands the task's conversation (or, without a task, the caller's
+//! user) to a human; the task then shows the state `escalatedState` maps `escalated` to.
+//! Every skill that names a `taskId` goes through `load_owned`.
 //! Unless `configuration.returnImmediately` is set, the call then waits (polling the fold
 //! every `pollIntervalMs`, at most `maxBlockMs`) for Fin's webhook events to move the task
 //! to INPUT_REQUIRED or a terminal state, and returns the task as it stands.
@@ -17,8 +24,11 @@ use crate::a2a::error::A2aError;
 use crate::a2a::route::Call;
 use crate::a2a::types::{Message, Role, Task, TaskState};
 use crate::config::Mode;
-use crate::fin::client::{ask_request, call, parse_ack, reply_request, start_request};
-use crate::fin::model::{to_hex, EventKind, FinEvent};
+use crate::fin::capabilities::procedure_from_skill;
+use crate::fin::client::{
+    ask_request, call, escalate_request, parse_ack, procedure_request, reply_request, start_request, EscalateTarget, FinRequest,
+};
+use crate::fin::model::{to_hex, EventKind, FinEvent, FinStatus};
 use crate::guard;
 use crate::store::TaskHeader;
 use crate::{fold, Ctx};
@@ -26,7 +36,37 @@ use crate::{fold, Ctx};
 /// Longest accepted `messageId`; it is hashed into the task id.
 const MAX_MESSAGE_ID_LEN: usize = 256;
 
+/// What a SendMessage asks Fin to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Skill {
+    Ask,
+    Escalate,
+    /// A Fin procedure id that passed the card's sanitizer.
+    Procedure(String),
+}
+
+const BAD_SKILL: &str = "message.metadata.skillId must be ask, escalate or run_procedure_<id>";
+const BAD_PROCEDURE: &str = "message.metadata.skillId has an invalid procedure id";
+
+/// `message.metadata.skillId`: absent (or null) is `ask`; otherwise exactly `ask`, `escalate`
+/// or `run_procedure_<id>` with an id the Agent Card could have advertised. The messages are
+/// fixed: the caller's value is never echoed.
+fn parse_skill(metadata: Option<&Value>) -> Result<Skill, A2aError> {
+    let Some(raw) = metadata.and_then(|m| m.get("skillId")).filter(|v| !v.is_null()) else {
+        return Ok(Skill::Ask);
+    };
+    match raw.as_str() {
+        Some("ask") => Ok(Skill::Ask),
+        Some("escalate") => Ok(Skill::Escalate),
+        Some(s) if s.starts_with(crate::fin::capabilities::PROCEDURE_SKILL_PREFIX) => procedure_from_skill(s)
+            .map(|id| Skill::Procedure(id.to_string()))
+            .ok_or_else(|| A2aError::InvalidParams(BAD_PROCEDURE.into())),
+        _ => Err(A2aError::InvalidParams(BAD_SKILL.into())),
+    }
+}
+
 struct Input {
+    skill: Skill,
     message_id: String,
     task_id: Option<String>,
     text: String,
@@ -43,6 +83,7 @@ fn parse_input(params: &Value) -> Result<Input, A2aError> {
     if message.role != Role::User {
         return Err(A2aError::InvalidParams("message.role must be ROLE_USER".into()));
     }
+    let skill = parse_skill(message.metadata.as_ref())?;
     let message_id = message.message_id.trim().to_string();
     if message_id.is_empty() || message_id.len() > MAX_MESSAGE_ID_LEN {
         return Err(A2aError::InvalidParams("message.messageId must be 1-256 characters".into()));
@@ -67,7 +108,7 @@ fn parse_input(params: &Value) -> Result<Input, A2aError> {
         Some(cfg) if cfg.is_object() => bool_param(cfg, "returnImmediately")?.unwrap_or(false),
         _ => false,
     };
-    Ok(Input { message_id, task_id, text, return_immediately })
+    Ok(Input { skill, message_id, task_id, text, return_immediately })
 }
 
 /// Deterministic conversation id for a new task: a retried SendMessage (same caller, same
@@ -136,7 +177,17 @@ async fn record_user_message<S: DataStorage>(
     })
 }
 
-async fn follow_up<S: DataStorage>(ctx: &Ctx<'_, S>, task_id: &str, input: &Input) -> Result<TaskHeader, A2aError> {
+/// Which states of an existing task a skill may act on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// Only INPUT_REQUIRED (a reply or a procedure run continues a paused conversation).
+    AwaitingInput,
+    /// Any non-terminal state (an escalation may interrupt a running conversation).
+    NotTerminal,
+}
+
+/// The caller's own task, checked against `gate`. Another user's task is `TaskNotFound`.
+async fn existing<S: DataStorage>(ctx: &Ctx<'_, S>, task_id: &str, gate: Gate) -> Result<TaskHeader, A2aError> {
     let header = load_owned(ctx, task_id).await?;
     if header.mode == Mode::StatelessAsk {
         return Err(A2aError::UnsupportedOperation("stateless tasks do not accept follow-up messages".into()));
@@ -144,6 +195,7 @@ async fn follow_up<S: DataStorage>(ctx: &Ctx<'_, S>, task_id: &str, input: &Inpu
     let events = ctx.store.load_events(task_id).await;
     match fold::task(&header, &events, ctx.settings.escalated_state).status.state {
         TaskState::InputRequired => {}
+        TaskState::Submitted | TaskState::Working if gate == Gate::NotTerminal => {}
         TaskState::Completed | TaskState::Failed | TaskState::Canceled => {
             return Err(A2aError::UnsupportedOperation("task is in a terminal state".into()))
         }
@@ -151,6 +203,11 @@ async fn follow_up<S: DataStorage>(ctx: &Ctx<'_, S>, task_id: &str, input: &Inpu
             return Err(A2aError::UnsupportedOperation("task is not awaiting input".into()))
         }
     }
+    Ok(header)
+}
+
+async fn follow_up<S: DataStorage>(ctx: &Ctx<'_, S>, task_id: &str, input: &Input) -> Result<TaskHeader, A2aError> {
+    let header = existing(ctx, task_id, Gate::AwaitingInput).await?;
     let now = now_ms(ctx);
     let req = reply_request(task_id, ctx.user, &input.text, now, ctx.settings.response_format.as_deref());
     call(ctx.client, ctx.fin, ctx.settings, &req).await.map_err(|e| e.to_a2a())?;
@@ -158,29 +215,32 @@ async fn follow_up<S: DataStorage>(ctx: &Ctx<'_, S>, task_id: &str, input: &Inpu
     Ok(header)
 }
 
-async fn start<S: DataStorage>(ctx: &Ctx<'_, S>, input: &Input) -> Result<TaskHeader, A2aError> {
+/// Opens a new task: one Fin call built by `build(conversation_id, now_ms)`, then the header
+/// and the user message. Returns the header and whether it is new (`false`: a retry of a
+/// message that already opened the task, with no Fin call).
+async fn open<S: DataStorage>(
+    ctx: &Ctx<'_, S>,
+    input: &Input,
+    mode: Mode,
+    build: impl FnOnce(&str, u64) -> Result<FinRequest, A2aError>,
+) -> Result<(TaskHeader, bool), A2aError> {
     let minted = mint_conversation_id(ctx.user, &input.message_id);
     if let Some(existing) = ctx.store.load_header(&minted).await {
         // A retry of a SendMessage that already started this task: no second Fin call.
         // The id hashes the caller, so another user's header cannot sit at this key.
-        return if existing.user_id == ctx.user { Ok(existing) } else { Err(A2aError::TaskNotFound) };
+        return if existing.user_id == ctx.user { Ok((existing, false)) } else { Err(A2aError::TaskNotFound) };
     }
     let now = now_ms(ctx);
     if !guard::allow_new_conversation(ctx.store, ctx.settings, ctx.user, now).await {
         return Err(A2aError::RateLimited { retry_after_s: Some(guard::retry_after_s(now)) });
     }
-    let mode = ctx.settings.mode;
-    let fmt = ctx.settings.response_format.as_deref();
-    let req = match mode {
-        Mode::Conversation => start_request(&minted, ctx.user, &input.text, now, fmt),
-        Mode::StatelessAsk => ask_request(&minted, ctx.user, &input.text, now, fmt),
-    };
+    let req = build(&minted, now)?;
     let body = call(ctx.client, ctx.fin, ctx.settings, &req).await.map_err(|e| e.to_a2a())?;
     let conversation_id = match parse_ack(&body) {
         Ok(ack) => ack.conversation_id,
         Err(e) => {
-            // Fin accepted the call (2xx) but the ack is not as documented. The request
-            // carried `minted` as its conversation_id, so keep tracking the task under it.
+            // Fin accepted the call (2xx) but the ack is not as documented. Keep tracking the
+            // task under the minted id (which the request carried, when it carries one).
             logger::warn!("[fin-agent-a2a-bridge] {e}; tracking the task under the minted conversation id");
             minted
         }
@@ -191,15 +251,90 @@ async fn start<S: DataStorage>(ctx: &Ctx<'_, S>, input: &Input) -> Result<TaskHe
         A2aError::Internal("storage unavailable".into())
     })?;
     record_user_message(ctx, &header.task_id, input, now).await?;
+    Ok((header, true))
+}
+
+async fn start<S: DataStorage>(ctx: &Ctx<'_, S>, input: &Input) -> Result<TaskHeader, A2aError> {
+    let mode = ctx.settings.mode;
+    let fmt = ctx.settings.response_format.as_deref();
+    let (header, _) = open(ctx, input, mode, |id, now| {
+        Ok(match mode {
+            Mode::Conversation => start_request(id, ctx.user, &input.text, now, fmt),
+            Mode::StatelessAsk => ask_request(id, ctx.user, &input.text, now, fmt),
+        })
+    })
+    .await?;
+    Ok(header)
+}
+
+/// `run_procedure_<id>`. A builder rejection is the caller's error, mapped to `InvalidParams`
+/// here and not through the generic Fin-error mapping.
+async fn run_procedure<S: DataStorage>(ctx: &Ctx<'_, S>, input: &Input, procedure_id: &str) -> Result<TaskHeader, A2aError> {
+    let build = |conversation_id: &str| {
+        procedure_request(procedure_id, conversation_id, ctx.user, Some(&input.text))
+            .map_err(|_| A2aError::InvalidParams(BAD_PROCEDURE.into()))
+    };
+    match &input.task_id {
+        Some(task_id) => {
+            let header = existing(ctx, task_id, Gate::AwaitingInput).await?;
+            let req = build(task_id)?;
+            let now = now_ms(ctx);
+            call(ctx.client, ctx.fin, ctx.settings, &req).await.map_err(|e| e.to_a2a())?;
+            record_user_message(ctx, task_id, input, now).await?;
+            Ok(header)
+        }
+        None => Ok(open(ctx, input, ctx.settings.mode, |id, _| build(id)).await?.0),
+    }
+}
+
+/// Local event that moves the task to Fin's `escalated` status, so the state follows
+/// `escalatedState`. Placed after the user message (at least 1 ms later) in the fold order.
+async fn record_escalated<S: DataStorage>(ctx: &Ctx<'_, S>, conversation_id: &str, after_ms: u64) -> Result<(), A2aError> {
+    let at_ms = now_ms(ctx).max(after_ms.saturating_add(1));
+    let event = FinEvent::new(conversation_id, at_ms, EventKind::StatusUpdated { status: FinStatus::Escalated, reason: None });
+    ctx.store.append_event(&event).await.map(|_| ()).map_err(|e| {
+        logger::warn!("[fin-agent-a2a-bridge] could not record escalation: {e}");
+        A2aError::Internal("storage unavailable".into())
+    })
+}
+
+/// `escalate`: by conversation id when the message names an owned task, else by the caller's
+/// user id (a new task, always in conversation mode: an escalation is not a one-shot ask).
+/// A 2xx from Fin is taken as the escalation; the response body is not interpreted.
+async fn escalate<S: DataStorage>(ctx: &Ctx<'_, S>, input: &Input) -> Result<TaskHeader, A2aError> {
+    let context = Some(input.text.as_str());
+    let (header, escalated_at) = match &input.task_id {
+        Some(task_id) => {
+            let header = existing(ctx, task_id, Gate::NotTerminal).await?;
+            let now = now_ms(ctx);
+            let req = escalate_request(EscalateTarget::Conversation(task_id), context);
+            call(ctx.client, ctx.fin, ctx.settings, &req).await.map_err(|e| e.to_a2a())?;
+            record_user_message(ctx, task_id, input, now).await?;
+            (header, Some(now))
+        }
+        None => {
+            let (header, fresh) = open(ctx, input, Mode::Conversation, |_, _| {
+                Ok(escalate_request(EscalateTarget::User(ctx.user), context))
+            })
+            .await?;
+            let at = fresh.then_some(header.created_at_ms);
+            (header, at)
+        }
+    };
+    if let Some(at) = escalated_at {
+        record_escalated(ctx, &header.task_id, at).await?;
+    }
     Ok(header)
 }
 
 /// SendMessage: returns `{"task": Task}` (the `SendMessageResponse` oneof).
 pub async fn handle<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Reply, A2aError> {
     let input = parse_input(&call.params)?;
-    let header = match &input.task_id {
-        Some(task_id) => follow_up(ctx, task_id, &input).await?,
-        None => start(ctx, &input).await?,
+    let header = match (&input.skill, &input.task_id) {
+        (Skill::Ask, Some(task_id)) => follow_up(ctx, task_id, &input).await?,
+        (Skill::Ask, None) => start(ctx, &input).await?,
+        (Skill::Procedure(id), _) => run_procedure(ctx, &input, id).await?,
+        (Skill::Escalate, _) => escalate(ctx, &input).await?,
     };
     let task = settle(ctx, &header, input.return_immediately).await;
     Ok(ok(&call, json!({ "task": task })))
