@@ -5,6 +5,7 @@
 //! self-describing, so `serde_json::Value` and internally tagged enums cannot round-trip
 //! through it directly, while a JSON string always can.
 
+pub mod card;
 pub mod counters;
 pub mod events;
 pub mod push;

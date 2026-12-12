@@ -878,4 +878,220 @@ mod pipeline {
         let r = t.request(rpc("GetTaskPushNotificationConfig", json!({"taskId": id, "id": "c1"})));
         assert_eq!(body(&r)["result"]["id"], "c1");
     }
+    // ---- Agent card and extended card (Task 11) -----------------------------------------
+    // All of these run the request phase on local storage (test-build `open_storage`).
+    // Remote-storage behavior of the card cache is Task 13's hard gate; the store layer
+    // itself is covered against `FakeStorage` in `store::card`.
+
+    const CARD_PATH: &str = "/.well-known/agent-card.json";
+
+    /// Number of `/fin/capabilities` calls Fin has seen.
+    fn capabilities_calls(calls: &Calls) -> usize {
+        calls.borrow().iter().filter(|(p, _)| p.starts_with("/fin/capabilities")).count()
+    }
+
+    /// The `user_id` query parameter of the n-th capabilities call.
+    fn capabilities_user(calls: &Calls, n: usize) -> Option<String> {
+        let calls = calls.borrow();
+        let (path, _) = calls.iter().filter(|(p, _)| p.starts_with("/fin/capabilities")).nth(n)?;
+        path.split_once("user_id=").map(|(_, u)| u.split('&').next().unwrap_or_default().to_string())
+    }
+
+    fn procedures_json(items: &[(&str, &str, &str)]) -> String {
+        let list: Vec<Value> = items.iter().map(|(id, name, desc)| json!({"id": id, "name": name, "description": desc})).collect();
+        json!({"procedures": list}).to_string()
+    }
+
+    fn capabilities_responder(payload: String) -> Responder {
+        Rc::new(move |path: &str, _body: &Value| {
+            assert!(path.starts_with("/fin/capabilities"), "unexpected Fin call {path}");
+            UnitHttpResponse::new(200).with_header("content-type", "application/json").with_body(payload.clone())
+        })
+    }
+
+    fn card_request() -> UnitHttpRequest {
+        UnitHttpRequest::get()
+            .with_path(CARD_PATH)
+            .with_header("host", "gw.example.com")
+            .with_header("x-forwarded-proto", "https")
+    }
+
+    fn skill_ids(card: &Value) -> Vec<String> {
+        card["skills"].as_array().map(|a| a.iter().filter_map(|s| s["id"].as_str().map(str::to_owned)).collect()).unwrap_or_default()
+    }
+
+    fn get_card(t: &mut UnitTest) -> Value {
+        let r = t.request(card_request());
+        assert_eq!(r.status_code(), 200, "{}", String::from_utf8_lossy(r.body()));
+        body(&r)
+    }
+
+    #[test]
+    fn card_lists_ask_escalate_and_procedures() {
+        let payload = procedures_json(&[("p1", "Refund", "Refund an order"), ("p-2", "Cancel", "Cancel an order")]);
+        let (mut t, calls) = tester_with(json!({"discoveryUserId": "svc"}), capabilities_responder(payload));
+        let card = get_card(&mut t);
+        assert_eq!(skill_ids(&card), ["ask", "escalate", "run_procedure_p1", "run_procedure_p-2"]);
+        let interfaces = card["supportedInterfaces"].as_array().cloned().unwrap_or_default();
+        let bindings: Vec<&str> = interfaces.iter().filter_map(|i| i["protocolBinding"].as_str()).collect();
+        assert_eq!(bindings, ["JSONRPC", "HTTP+JSON"], "no gRPC");
+        for i in &interfaces {
+            assert_eq!(i["protocolVersion"], "1.0");
+            assert_eq!(i["url"], "https://gw.example.com/");
+        }
+        assert_eq!(capabilities_calls(&calls), 1);
+        assert_eq!(capabilities_user(&calls, 0).as_deref(), Some("svc"));
+        assert_eq!(card["capabilities"]["extendedAgentCard"], true);
+        // Nothing secret reaches the card.
+        let text = card.to_string();
+        assert!(!text.contains(TOKEN) && !text.contains("whsec-123"));
+    }
+
+    #[test]
+    fn card_untrusted_wrapper_kept() {
+        let payload = procedures_json(&[
+            ("p1", "<untrusted-content source=\"fin\">Refund</untrusted-content>", "<untrusted-content source=\"fin\">Refund an order</untrusted-content>"),
+            ("p2", "Plain name", "Plain </untrusted-content> description"),
+        ]);
+        let (mut t, _) = tester_with(json!({"discoveryUserId": "svc"}), capabilities_responder(payload));
+        let card = get_card(&mut t);
+        let skills = card["skills"].as_array().cloned().unwrap_or_default();
+        assert_eq!(skills[2]["name"], "<untrusted-content source=\"fin\">Refund</untrusted-content>");
+        assert_eq!(skills[2]["description"], "<untrusted-content source=\"fin\">Refund an order</untrusted-content>");
+        // Unwrapped fields are wrapped, and a smuggled closing tag cannot end the wrapper early.
+        assert_eq!(skills[3]["name"], "<untrusted-content>Plain name</untrusted-content>");
+        let d = skills[3]["description"].as_str().unwrap_or_default();
+        assert!(d.starts_with("<untrusted-content>") && d.ends_with("</untrusted-content>"));
+        assert_eq!(d.matches("</untrusted-content>").count(), 1, "{d}");
+    }
+
+    #[test]
+    fn card_served_without_version_header() {
+        let (mut t, _) = tester(json!({}));
+        // No A2A-Version, no identity, no content type.
+        let r = t.request(UnitHttpRequest::get().with_path(CARD_PATH));
+        assert_eq!(r.status_code(), 200);
+        assert_eq!(body(&r)["capabilities"]["extendedAgentCard"], true);
+        // The same request shape on an A2A route is gated.
+        let r = t.request(UnitHttpRequest::get().with_path("/tasks").with_header("x-user-id", "alice"));
+        assert_eq!(r.status_code(), 400);
+    }
+
+    #[test]
+    fn capabilities_failure_falls_back_to_static_skills() {
+        for responder in [
+            fin_status(500),
+            fin_status(401),
+            Rc::new(|_: &str, _: &Value| UnitHttpResponse::new(200).with_body("not json")) as Responder,
+        ] {
+            let (mut t, calls) = tester_with(json!({"discoveryUserId": "svc"}), responder);
+            let r = t.request(card_request());
+            assert_eq!(r.status_code(), 200);
+            assert_eq!(skill_ids(&body(&r)), ["ask", "escalate"]);
+            assert_eq!(capabilities_calls(&calls), 1);
+        }
+    }
+
+    #[test]
+    fn extended_card_uses_caller_user_id() {
+        let payload = procedures_json(&[("p1", "Refund", "Refund an order")]);
+        let (mut t, calls) = tester_with(json!({"discoveryUserId": "svc"}), capabilities_responder(payload));
+        let r = t.request(rpc("GetExtendedAgentCard", json!({})));
+        assert_eq!(r.status_code(), 200);
+        assert_eq!(skill_ids(&body(&r)["result"]), ["ask", "escalate", "run_procedure_p1"]);
+        assert_eq!(capabilities_user(&calls, 0).as_deref(), Some("alice"));
+
+        let r = t.request(rest("GET", "/extendedAgentCard", "bob", None));
+        assert_eq!(r.status_code(), 200);
+        assert_eq!(skill_ids(&body(&r)), ["ask", "escalate", "run_procedure_p1"]);
+        assert_eq!(capabilities_user(&calls, 1).as_deref(), Some("bob"));
+
+        // Not cached across calls or users, and never shared with the public card.
+        let _ = t.request(rpc("GetExtendedAgentCard", json!({})));
+        assert_eq!(capabilities_calls(&calls), 3);
+
+        // Same identity and version rules as every other A2A method.
+        let r = t.request(rpc_as(None, "GetExtendedAgentCard", json!({})));
+        assert_eq!(rpc_error_code(&r), -32602);
+        assert_eq!(capabilities_calls(&calls), 3);
+        let no_version = UnitHttpRequest::get().with_path("/extendedAgentCard").with_header("x-user-id", "bob");
+        assert_eq!(t.request(no_version).status_code(), 400);
+    }
+
+    #[test]
+    fn extended_card_failure_falls_back_to_static_skills() {
+        let (mut t, _) = tester_with(json!({}), fin_status(500));
+        let r = t.request(rpc("GetExtendedAgentCard", json!({})));
+        assert_eq!(r.status_code(), 200);
+        assert_eq!(skill_ids(&body(&r)["result"]), ["ask", "escalate"]);
+    }
+
+    #[test]
+    fn card_cached_across_calls() {
+        let payload = procedures_json(&[("p1", "Refund", "Refund an order")]);
+        let (mut t, calls) = tester_with(json!({"discoveryUserId": "svc", "cardTtlMs": 60000}), capabilities_responder(payload));
+        let first = get_card(&mut t);
+        let second = get_card(&mut t);
+        assert_eq!(first, second);
+        assert_eq!(capabilities_calls(&calls), 1, "second request is served from storage");
+        t.sleep(Duration::from_millis(60_001));
+        assert_eq!(skill_ids(&get_card(&mut t)), ["ask", "escalate", "run_procedure_p1"]);
+        assert_eq!(capabilities_calls(&calls), 2, "expired entry is refetched");
+    }
+
+    #[test]
+    fn failure_fallback_is_cached_briefly() {
+        let healthy = Rc::new(std::cell::Cell::new(false));
+        let flag = healthy.clone();
+        let payload = procedures_json(&[("p1", "Refund", "Refund an order")]);
+        let responder: Responder = Rc::new(move |_: &str, _: &Value| {
+            if flag.get() {
+                UnitHttpResponse::new(200).with_body(payload.clone())
+            } else {
+                UnitHttpResponse::new(503)
+            }
+        });
+        let (mut t, calls) = tester_with(json!({"discoveryUserId": "svc"}), responder);
+        assert_eq!(skill_ids(&get_card(&mut t)), ["ask", "escalate"]);
+        assert_eq!(skill_ids(&get_card(&mut t)), ["ask", "escalate"]);
+        assert_eq!(capabilities_calls(&calls), 1, "a failing Fin is not hammered");
+        healthy.set(true);
+        t.sleep(Duration::from_secs(29));
+        assert_eq!(skill_ids(&get_card(&mut t)), ["ask", "escalate"]);
+        assert_eq!(capabilities_calls(&calls), 1, "still inside the 30 s failure window");
+        t.sleep(Duration::from_secs(2));
+        assert_eq!(skill_ids(&get_card(&mut t)), ["ask", "escalate", "run_procedure_p1"]);
+        assert_eq!(capabilities_calls(&calls), 2, "recovery after the failure window");
+    }
+
+    #[test]
+    fn unset_discovery_user_id_makes_no_fin_call() {
+        let (mut t, calls) = tester(json!({}));
+        let card = get_card(&mut t);
+        assert_eq!(skill_ids(&card), ["ask", "escalate"]);
+        assert!(calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn card_streaming_false_until_implemented() {
+        let (mut t, _) = tester(json!({}));
+        let card = get_card(&mut t);
+        assert_eq!(card["capabilities"]["streaming"], crate::handlers::card::STREAMING_IMPLEMENTED);
+        assert_eq!(card["capabilities"]["streaming"], false, "Task 9 flips the constant and this assertion");
+        let d = card["description"].as_str().unwrap_or_default();
+        assert!(d.contains("Streaming is not supported"), "{d}");
+    }
+
+    #[test]
+    fn card_push_flag_follows_allow_list() {
+        let (mut t, _) = tester(json!({}));
+        let card = get_card(&mut t);
+        assert_eq!(card["capabilities"]["pushNotifications"], false);
+        assert!(!card["description"].as_str().unwrap_or_default().contains("allow-list"));
+
+        let (mut t, _) = tester(json!({"pushAllowedHosts": ["hooks.example.com"]}));
+        let card = get_card(&mut t);
+        assert_eq!(card["capabilities"]["pushNotifications"], true);
+        assert!(card["description"].as_str().unwrap_or_default().contains("allow-list"));
+    }
 }

@@ -45,7 +45,7 @@ project: `fin-agent-a2a-bridge-definition` (schema) and `fin-agent-a2a-bridge-fl
 | `SendStreamingMessage`, `SubscribeToTask` | relay or buffered SSE per `streamingMode`; `SubscribeToTask` on a terminal task is unsupported |
 | `GetTask`, `ListTasks`, `CancelTask` | fold stored events; cancel is a local `CANCELED` marker (Fin has no cancel API) |
 | `*TaskPushNotificationConfig` | Create/Get/List/Delete on per-replica push-config records; see [Push notifications](#push-notifications) |
-| `GetExtendedAgentCard` | `/fin/capabilities` for the caller's user id |
+| `GetExtendedAgentCard` | public card plus `/fin/capabilities` skills for the caller's user id; see [Agent Card](#agent-card) |
 
 Status map: `thinking|replying` to `TASK_STATE_WORKING`; `awaiting_user_reply` to
 `TASK_STATE_INPUT_REQUIRED`; `escalated` to `INPUT_REQUIRED` or `FAILED` (config
@@ -77,6 +77,44 @@ If the marker write fails the handler answers 500 so Fin redelivers; the retry i
 idempotent because the append dedupes on the event id, and its marker write triggers the
 pushes. Push outcomes never change the reply to Fin.
 
+## Agent Card
+
+`GET /.well-known/agent-card.json` (under the policy base path) is served by the policy, with
+no `A2A-Version` header and no caller identity; other methods on that path pass through. The
+extended card is `GetExtendedAgentCard` (JSON-RPC) and `GET /extendedAgentCard` (HTTP+JSON),
+and follows the normal version and identity rules.
+
+- **Interfaces:** `supportedInterfaces` lists `JSONRPC` and `HTTP+JSON`, each with
+  `protocolVersion: "1.0"`, both at the gateway-facing URL. No gRPC. The URL is built from
+  `:authority`/`Host` (validated as a plain `host[:port]`) and `x-forwarded-proto` (only
+  `http`/`https`), falling back to the bare base path. Those headers are client-controlled and
+  used for nothing else; operators should front the gateway with a canonical host.
+- **Capabilities, kept honest:** `streaming` follows the constant
+  `handlers::card::STREAMING_IMPLEMENTED` (false until the streaming task flips it) and the
+  description says so through the same helper; `pushNotifications` is true only when
+  `pushAllowedHosts` is non-empty; `extendedAgentCard` is true.
+- **Skills:** always `ask` and `escalate`; plus `run_procedure_<id>` for each procedure
+  `/fin/capabilities` returns for `discoveryUserId` (none, and no Fin call, when it is unset).
+  At most 50 procedures; ids must match `[A-Za-z0-9_-]{1,64}` (others are skipped) so the
+  skill id maps back to the procedure id. Names and descriptions are untrusted Fin text: they
+  stay in (or are put into) `<untrusted-content>` tags, are length-capped (100/500 characters)
+  and a closing tag inside the text is escaped. The Fin token never appears in the card.
+- **Security:** no `securitySchemes` are declared; the description states that authentication
+  is the operator's gateway policies' responsibility. The policy enforces no API key itself.
+- **Cache:** only the procedures are cached (the URL is rendered per request, so a forged
+  `Host` cannot poison the cache). Each replica writes its own `pod:{r}:card` with a plain put
+  (value: `fetched_at_ms`, `valid_for_ms`, discovery user, procedures); readers take the
+  freshest entry across replicas; nothing is deleted. Valid for `cardTtlMs`.
+- **Failure:** a capabilities failure (transport, non-2xx, bad JSON) serves the static skills
+  with HTTP 200 and caches that outcome for `min(cardTtlMs, 30000)` ms, so a failing Fin is not
+  called on every card request. Logs carry neither the token nor the body.
+- **Extended card:** the public card with skills fetched for the caller's own user id. Not
+  cached (it is per user), so each call costs one Fin call; a failure falls back to the static
+  skills.
+- **Unverified:** the `/fin/capabilities` request (`?user_id=` query parameter) and response
+  shape (a `procedures` array of `{id, name, description}`) are not verified against live Fin;
+  the parser is tolerant.
+
 ## Push notifications
 
 **PDK finding: no request-time service registration.** PDK 1.11 registers outbound
@@ -87,8 +125,8 @@ register a cluster for a host it first sees in a request. So:
   identically in `configure`, so cluster names match);
 - `CreateTaskPushNotificationConfig` refuses (InvalidParams) any URL whose host is not on
   that list. **An empty `pushAllowedHosts` disables push notifications**: Create rejects
-  every URL. The agent card keeps `capabilities.pushNotifications: true` and must state
-  that push targets are limited to operator-approved hosts (the card is not served yet).
+  every URL. The agent card sets `capabilities.pushNotifications` to true only when the list is
+  non-empty, and its description states that delivery only reaches hosts on the allow-list.
 
 Methods (both bindings): Create, Get, List, Delete. Configs follow task ownership (another
 user's task, an unknown task, or an unknown config id is `TaskNotFound`). At most 5 live

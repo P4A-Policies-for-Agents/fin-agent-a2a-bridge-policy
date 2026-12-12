@@ -59,6 +59,8 @@ pub struct Ctx<'a, S: DataStorage> {
     pub user: &'a str,
     /// Push destinations registered in [`init`], one per `pushAllowedHosts` entry.
     pub push_targets: &'a [handlers::push::PushTarget],
+    /// Gateway-facing base URL for the Agent Card interfaces (see `handlers::card::public_url`).
+    pub public_url: &'a str,
 }
 
 /// Flex init: runs once per replica before `configure` and registers the Intercom cluster
@@ -194,7 +196,8 @@ fn is_agent_card_path(path_only: &str, base: &str) -> bool {
 
 /// The request filter.
 ///
-/// Order: agent card path first (pass-through until Task 11), the webhook path, then
+/// Order: agent card path first (GET only, served without the version gate or an identity;
+/// other methods pass through), the webhook path, then
 /// A2A classification, the body-size cap, the version gate on the classified binding, the
 /// caller identity, and the operation handler.
 async fn dispatch<S: DataStorage>(rs: RequestState, client: HttpClient, env: &Env<S>) -> Flow<()> {
@@ -211,8 +214,36 @@ async fn dispatch<S: DataStorage>(rs: RequestState, client: HttpClient, env: &En
         logger::warn!("{LOG} replica registry check failed: {e}");
     }
 
+    let public_url = handlers::card::public_url(
+        h.header(":authority").as_deref(),
+        h.header("host").as_deref(),
+        h.header("x-forwarded-proto").as_deref(),
+        h.header(":scheme").as_deref(),
+        &env.base_path,
+    );
     if is_agent_card_path(path_only, &env.base_path) {
-        return Flow::Continue(()); // TODO(Task 11): serve the agent card.
+        if !method.eq_ignore_ascii_case("GET") {
+            return Flow::Continue(());
+        }
+        let ctx = Ctx {
+            settings: &env.settings,
+            store: &store,
+            client: &client,
+            fin: &env.fin,
+            timer: &env.timer,
+            user: "", // the public card is not per user
+            push_targets: &env.push_targets,
+            public_url: &public_url,
+        };
+        // The card embeds the request's Host, so shared caches must key on it.
+        let extra = vec![
+            ("cache-control".to_string(), "public, max-age=60".to_string()),
+            ("vary".to_string(), "Host, X-Forwarded-Proto".to_string()),
+        ];
+        return match handlers::card::public(&ctx).await {
+            Ok(r) => respond(r, extra),
+            Err(e) => respond_error(&e, Binding::HttpJson, None),
+        };
     }
     // Fin webhooks are not A2A traffic: handled before classification and the version gate.
     if path_only == env.settings.webhook_path && method.eq_ignore_ascii_case("POST") {
@@ -235,6 +266,7 @@ async fn dispatch<S: DataStorage>(rs: RequestState, client: HttpClient, env: &En
                     timer: &env.timer,
                     user: &header.user_id,
                     push_targets: &env.push_targets,
+                    public_url: "",
                 };
                 handlers::push::notify(&ctx, &header).await;
             }
@@ -301,6 +333,7 @@ async fn dispatch<S: DataStorage>(rs: RequestState, client: HttpClient, env: &En
         timer: &env.timer,
         user: &user,
         push_targets: &env.push_targets,
+        public_url: &public_url,
     };
     let binding = call.binding;
     let rpc_id = call.rpc_id.clone();
@@ -324,7 +357,8 @@ async fn run<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Reply, A2aE
         Op::GetPush => handlers::push::get(ctx, call).await,
         Op::ListPush => handlers::push::list(ctx, call).await,
         Op::DeletePush => handlers::push::delete(ctx, call).await,
-        // TODO(Task 9): streaming; TODO(Task 11): extended card.
-        Op::SendStreamingMessage | Op::SubscribeToTask | Op::GetExtendedAgentCard => Err(A2aError::UnsupportedOperation("operation is not available".into())),
+        Op::GetExtendedAgentCard => Ok(handlers::ok(&call, handlers::card::extended(ctx, ctx.user).await?)),
+        // TODO(Task 9): streaming.
+        Op::SendStreamingMessage | Op::SubscribeToTask => Err(A2aError::UnsupportedOperation("operation is not available".into())),
     }
 }

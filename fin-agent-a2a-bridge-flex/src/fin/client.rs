@@ -141,13 +141,13 @@ pub fn csat_request(conversation_id: &str, rating: &str, remark: Option<&str>) -
     FinRequest { path: "/fin/csat".to_string(), body: body.to_string() }
 }
 
-#[allow(dead_code)] // TODO(Task 11): remove once the agent card uses it.
-pub fn capabilities_request() -> FinRequest {
-    FinRequest { path: "/fin/capabilities".to_string(), body: String::new() }
+/// `GET /fin/capabilities` for one Fin user. UNVERIFIED against live Fin: the user id is
+/// sent as a `user_id` query parameter (a `GET` carries no body here).
+pub fn capabilities_request(user_id: &str) -> FinRequest {
+    FinRequest { path: format!("/fin/capabilities?user_id={}", encode_segment(user_id)), body: String::new() }
 }
 
-/// Percent-encode one path segment (RFC 3986 unreserved characters pass through).
-#[allow(dead_code)] // TODO(Task 12): remove once skills routing uses it.
+/// Percent-encode one path segment or query value (RFC 3986 unreserved characters pass through).
 fn encode_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -306,8 +306,8 @@ mod tests {
 
     #[test]
     fn capabilities_request_has_no_body() {
-        let c = capabilities_request();
-        assert_eq!(c.path, "/fin/capabilities");
+        let c = capabilities_request("user 9&x");
+        assert_eq!(c.path, "/fin/capabilities?user_id=user%209%26x");
         assert!(c.body.is_empty());
     }
 
