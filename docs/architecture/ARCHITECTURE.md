@@ -100,6 +100,12 @@ below 2.14, unknown region, bad enums, inconsistent timings).
 
 The caller identity maps to the Fin `user.id`; only the User role is supported. Tasks are
 owner-scoped: operations on another user's task yield `TaskNotFound` (no existence leak).
+
+**Trust note:** the default `userIdExpr` reads the `x-user-id` request header, and the
+gateway does not strip that header. A trusted upstream policy (for example an
+authentication policy earlier in the chain) must set or overwrite it. If clients can send
+it directly, a client-supplied value impersonates another Fin user and grants access to
+that user's tasks.
 Fin 401/403 map to an upstream-auth error, 404 to `TaskNotFound` (`-32001`), 429 to a
 rate-limit error with `Retry-After`, and 5xx/timeouts to an internal error whose
 `ErrorInfo.reason` names the cause.

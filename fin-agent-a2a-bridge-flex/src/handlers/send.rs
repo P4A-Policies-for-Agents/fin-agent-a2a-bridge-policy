@@ -89,21 +89,33 @@ fn is_settled(state: TaskState) -> bool {
 }
 
 /// Current task, after waiting for it to settle unless `return_immediately`.
+///
+/// `max_block_ms` bounds the elapsed time measured on the timer's clock from a start instant
+/// taken before the first sleep, not the sum of requested steps. An iteration cap keeps the
+/// loop bounded even if the clock stalls or goes backwards.
 async fn settle<S: DataStorage>(ctx: &Ctx<'_, S>, header: &TaskHeader, return_immediately: bool) -> Task {
     let budget = ctx.settings.max_block_ms;
-    let mut waited = 0u64;
+    let poll = ctx.settings.poll_interval_ms.max(1);
+    let max_sleeps = budget.div_ceil(poll).saturating_add(1);
+    let start = ctx.timer.now();
+    let mut sleeps = 0u64;
     loop {
         let events = ctx.store.load_events(&header.task_id).await;
         let task = fold::task(header, &events, ctx.settings.escalated_state);
-        if return_immediately || is_settled(task.status.state) || waited >= budget {
+        let elapsed = ctx
+            .timer
+            .now()
+            .duration_since(start)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        if return_immediately || is_settled(task.status.state) || elapsed >= budget || sleeps >= max_sleeps {
             return task;
         }
-        let step = poll_step(ctx.settings.poll_interval_ms, waited, budget);
+        let step = poll_step(poll, elapsed, budget);
         if !ctx.timer.sleep(step).await {
             // The timer was dropped (filter shutting down): answer with what we have.
             return task;
         }
-        waited += u64::try_from(step.as_millis()).unwrap_or(u64::MAX);
+        sleeps += 1;
     }
 }
 

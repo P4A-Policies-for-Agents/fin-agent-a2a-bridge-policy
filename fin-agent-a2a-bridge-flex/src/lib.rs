@@ -54,7 +54,6 @@ const AGENT_CARD_PATH: &str = "/.well-known/agent-card.json";
 pub struct Ctx<'a, S: DataStorage> {
     pub settings: &'a Settings,
     pub store: &'a Store<'a, S>,
-    pub replica_id: &'a str,
     pub client: &'a HttpClient,
     /// The regional Intercom service registered in [`init`].
     pub fin: &'a Service,
@@ -78,7 +77,8 @@ fn init(abi: &dyn pdk::flex_abi::api::FlexAbi) -> Result<(), anyhow::Error> {
         .and_then(|s| fin::client::fin_service(&s));
     match parsed {
         Ok(service) => abi.service_create(service)?,
-        Err(e) => abi.log_warn(&format!("{LOG} Fin service not registered: {e}")),
+        // Generic on purpose: a serde error can quote configuration values.
+        Err(_) => abi.log_warn(&format!("{LOG} Fin service not registered: invalid configuration")),
     }
     abi.setup()?;
     Ok(())
@@ -260,7 +260,6 @@ async fn dispatch<S: DataStorage>(rs: RequestState, client: HttpClient, env: &En
     let ctx = Ctx {
         settings: &env.settings,
         store: &store,
-        replica_id: &env.replica_id,
         client: &client,
         fin: &env.fin,
         timer: &env.timer,

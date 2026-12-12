@@ -80,7 +80,9 @@ spec:
       title: User Id Expression
       description: >
         Expression that resolves the Fin user id from the caller identity. Defaults to
-        the x-user-id request header.
+        the x-user-id request header. Trust note: the gateway does not strip this header,
+        so a trusted upstream policy (for example an authentication policy) must set or
+        overwrite it. A client-supplied value is impersonation of another Fin user.
       type: string
       default: "attributes.headers['x-user-id']"
     discoveryUserId:

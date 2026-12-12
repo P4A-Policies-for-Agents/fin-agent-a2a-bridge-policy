@@ -29,6 +29,14 @@ async fn current<S: DataStorage>(ctx: &Ctx<'_, S>, header: &TaskHeader) -> Task 
     fold::task(header, &events, ctx.settings.escalated_state)
 }
 
+/// Serialises a task for a response; a failure is an internal error with no detail.
+fn task_value(task: &Task) -> Result<Value, A2aError> {
+    serde_json::to_value(task).map_err(|_| {
+        logger::warn!("[fin-agent-a2a-bridge] could not serialise task");
+        A2aError::Internal("internal error".into())
+    })
+}
+
 /// GetTask: the caller's task, history trimmed to `historyLength` when given.
 pub async fn get<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Reply, A2aError> {
     let id = task_id(&call)?;
@@ -36,7 +44,7 @@ pub async fn get<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Reply, 
     let header = load_owned(ctx, id).await?;
     let mut task = current(ctx, &header).await;
     trim_history(&mut task, history_length);
-    Ok(ok(&call, serde_json::to_value(&task).unwrap_or(Value::Null)))
+    Ok(ok(&call, task_value(&task)?))
 }
 
 fn state_name(state: TaskState) -> String {
@@ -132,5 +140,5 @@ pub async fn cancel<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Repl
             current(ctx, &header).await
         }
     };
-    Ok(ok(&call, serde_json::to_value(&task).unwrap_or(Value::Null)))
+    Ok(ok(&call, task_value(&task)?))
 }
