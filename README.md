@@ -1,0 +1,34 @@
+# Fin Agent A2A Bridge Policy
+
+A MuleSoft Omni Gateway custom policy (PDK 1.11.0, Rust to WASM) that exposes
+Intercom's **Fin Agent API** as an **A2A v1.0** agent over the JSON-RPC and
+HTTP+JSON bindings.
+
+> Status: scaffold. The configuration schema and the validated `Settings` view
+> exist; the A2A and Fin wire layers, storage, and handlers are added task by task.
+> See [docs/architecture/ARCHITECTURE.md](docs/architecture/ARCHITECTURE.md).
+
+## Layout
+
+- `fin-agent-a2a-bridge-definition/`: `gcl.yaml` schema, `exchange.json`, icon.
+- `fin-agent-a2a-bridge-flex/`: the Rust implementation, tests and playground.
+
+## Build and test
+
+Requires Rust 1.97.0 (pinned in `rust-toolchain.toml`) and `cargo-anypoint` 1.11.0.
+
+```
+cd fin-agent-a2a-bridge-flex
+make setup      # installs cargo-anypoint 1.11.0
+make test-unit  # unit tests, no Docker
+make build      # builds the WASM policy and generated definition/implementation
+```
+
+`make build` publishes the definition to the local `~/.exchange` cache (not to
+Anypoint Exchange) and regenerates `src/generated/config.rs` from `gcl.yaml`.
+
+Publishing and releasing go through the P4A platform only.
+
+## License
+
+Apache 2.0, see [LICENSE](LICENSE).

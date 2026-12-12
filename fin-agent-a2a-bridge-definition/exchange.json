@@ -1,0 +1,8 @@
+{
+  "main": "gcl.yaml",
+  "groupId": "00000000-0000-0000-0000-000000000000",
+  "assetId": "fin-agent-a2a-bridge-policy",
+  "version": "0.1.0",
+  "name": "Fin Agent A2A Bridge",
+  "description": "Exposes Intercom's Fin Agent API as an A2A v1.0 agent (JSON-RPC and HTTP+JSON) with event-sourced task state."
+}

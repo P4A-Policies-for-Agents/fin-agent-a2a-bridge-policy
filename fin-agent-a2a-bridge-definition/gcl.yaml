@@ -1,0 +1,134 @@
+---
+apiVersion: gateway.mulesoft.com/v1alpha1
+kind: Extension
+metadata:
+  labels:
+    title: Fin Agent A2A Bridge
+    description: Exposes Intercom's Fin Agent API as an A2A v1.0 agent (JSON-RPC and HTTP+JSON) with event-sourced task state.
+    category: A2A
+    metadata/interfaceScope: api
+    metadata/capabilities/assetTypes: a2a_v1
+spec:
+  extends:
+    - name: extension-definition
+      namespace: default
+  properties:
+    accessToken:
+      title: Intercom Access Token
+      description: >
+        Intercom access token used as the Bearer credential on every Fin Agent API call.
+      type: string
+      "@context":
+        "@characteristics":
+          - "security:sensitive"
+    region:
+      title: Intercom Region
+      description: Intercom data region. Selects the API host (us, eu or au).
+      type: string
+      enum:
+        - us
+        - eu
+        - au
+      default: us
+    intercomVersion:
+      title: Intercom Version
+      description: >
+        Value of the Intercom-Version header. Must be 2.14 or later.
+      type: string
+      default: "2.18"
+    webhookSecret:
+      title: Webhook Signing Secret
+      description: >
+        Secret used to verify the HMAC-SHA256 signature in the
+        X-Fin-Agent-API-Webhook-Signature header on Fin webhooks.
+      type: string
+      "@context":
+        "@characteristics":
+          - "security:sensitive"
+    webhookPath:
+      title: Webhook Path
+      description: Path on which Fin webhook deliveries are received.
+      type: string
+      default: /fin/webhook
+    responseFormat:
+      title: Response Format
+      description: Format of Fin answers placed in A2A artifacts (html or markdown).
+      type: string
+      enum:
+        - html
+        - markdown
+      default: markdown
+    mode:
+      title: Conversation Mode
+      description: >
+        "conversation" keeps a Fin conversation per A2A task. "stateless-ask" sends
+        every message as an independent ask.
+      type: string
+      enum:
+        - conversation
+        - stateless-ask
+      default: conversation
+    escalatedState:
+      title: Escalated State
+      description: A2A task state reported when Fin escalates a conversation to a human.
+      type: string
+      enum:
+        - input-required
+        - failed
+      default: input-required
+    userIdExpr:
+      title: User Id Expression
+      description: >
+        Expression that resolves the Fin user id from the caller identity. Defaults to
+        the x-user-id request header.
+      type: string
+      default: "attributes.headers['x-user-id']"
+    discoveryUserId:
+      title: Discovery User Id
+      description: Fin user id used to read capabilities for the public Agent Card.
+      type: string
+    taskTtlMs:
+      title: Task TTL (ms)
+      description: How long task state is retained in gateway storage.
+      type: integer
+      default: 86400000
+    maxBlockMs:
+      title: Max Block (ms)
+      description: Longest time a blocking SendMessage waits for Fin before returning the current task.
+      type: integer
+      default: 30000
+    pollIntervalMs:
+      title: Poll Interval (ms)
+      description: Delay between storage polls while a request waits for Fin.
+      type: integer
+      default: 500
+    pushAllowedHosts:
+      title: Push Allowed Hosts
+      description: >
+        Hostnames that push notification targets may use. Empty allows any public https host.
+      type: array
+      items:
+        type: string
+    maxNewConvPerUserHour:
+      title: Max New Conversations Per User Per Hour
+      description: Best-effort billing guard on new Fin conversations per user per hour. 0 disables it.
+      type: integer
+      default: 0
+    cardTtlMs:
+      title: Agent Card Cache TTL (ms)
+      description: How long the discovered Agent Card is cached in gateway storage.
+      type: integer
+      default: 300000
+    streamingMode:
+      title: Streaming Mode
+      description: >
+        "relay" streams Fin events as they arrive. "buffered" returns one SSE body once
+        the turn settles.
+      type: string
+      enum:
+        - relay
+        - buffered
+      default: relay
+  required:
+    - accessToken
+    - webhookSecret
