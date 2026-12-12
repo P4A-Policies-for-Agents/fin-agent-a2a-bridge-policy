@@ -24,8 +24,9 @@ make test-unit  # unit tests, no Docker
 make build      # builds the WASM policy and generated definition/implementation
 ```
 
-`make build` publishes the definition to the local `~/.exchange` cache (not to
-Anypoint Exchange) and regenerates `src/generated/config.rs` from `gcl.yaml`.
+`make build` builds the definition locally, regenerates `src/generated/config.rs`
+from `gcl.yaml`, and keeps all intermediate files under `target/` (nothing is written
+to `~/.exchange`). It requires `jq`.
 
 Publishing and releasing go through the P4A platform only.
 

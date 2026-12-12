@@ -8,6 +8,21 @@ DEFINITION_GAV          = $(shell cargo anypoint get-policy-definition-gav)
 DEFINITION_NAMESPACE    := default
 MIN_FLEX_VERSION        := 1.9.3
 DEFINITION_DIR          := ../fin-agent-a2a-bridge-definition
+# The PDK tooling resolves the policy definition from $HOME/.exchange. To avoid writing to the
+# real home directory, the definition is staged under target/ and HOME is overridden for those calls.
+LOCAL_HOME              := $(CURDIR)/target/anypoint-home
+DEFINITION_STAGE        = $(LOCAL_HOME)/.exchange/exchange_modules/$(subst :,/,$(DEFINITION_GAV))
+
+# Local equivalent of `pdk install-policy --path`: copies each asset's main file to
+# <target>/<groupId>/<assetId>/<version>/. Done with jq/cp because the CLI command needs a
+# logged-in session and would look the definition up in the real ~/.exchange.
+# usage: $(call install_local,<target dir>)
+define install_local
+	@for d in $(BUILD_POLICY_DIR)/$(CRATE_NAME)/implementation $(DEFINITION_STAGE); do \
+		dest="$(1)/$$(jq -r '[.groupId,.assetId,.version]|join("/")' $$d/exchange.json)"; \
+		mkdir -p "$$dest" && cp "$$d/$$(jq -r .main $$d/exchange.json)" "$$dest/"; \
+	done
+endef
 
 
 ifeq ($(OS), Windows_NT)
@@ -22,23 +37,25 @@ endif
 setup: install-cargo-anypoint ## Setup Cargo Anypoint to build
 
 .PHONY: build-asset-files
-build-asset-files:  ## Publishes the definition to the local exchange cache and generates src/generated/config.rs
-	@$(MAKE) -C $(DEFINITION_DIR) release-local
-	@cargo anypoint config-gen -m $(DEFINITION_DIR)/target/definition/gcl.yaml -o src/generated/config.rs
+build-asset-files:  ## Builds the definition locally and generates src/generated/config.rs
+	@$(MAKE) -C $(DEFINITION_DIR) build
+	@cargo anypoint config-gen -m $(DEFINITION_DIR)/target/definition-dev/gcl.yaml -o src/generated/config.rs
 	@rustfmt --edition 2021 src/generated/config.rs 2>/dev/null || true
+	@rm -rf $(DEFINITION_STAGE) && mkdir -p $(DEFINITION_STAGE)
+	@cp $(DEFINITION_DIR)/target/definition/* $(DEFINITION_DIR)/target/asset/definition.zip $(DEFINITION_STAGE)/
 
 .PHONY: build
 build: build-asset-files ## Builds the policy implementation
 	@cargo build --target $(TARGET) --release
-	@cargo anypoint build-policy --target=$(BUILD_POLICY_DIR) --wasm=$(TARGET_DIR)/$(CRATE_NAME).wasm --min-runtime-version=$(MIN_FLEX_VERSION)
-	@anypoint-cli-v4 pdk install-policy --target $(TARGET_DIR) --path $(BUILD_POLICY_DIR)/$(CRATE_NAME)/implementation/
+	@HOME=$(LOCAL_HOME) cargo-anypoint build-policy --target=$(BUILD_POLICY_DIR) --wasm=$(TARGET_DIR)/$(CRATE_NAME).wasm --min-runtime-version=$(MIN_FLEX_VERSION)
+	$(call install_local,$(TARGET_DIR))
 	@echo $(POLICY_REF_NAME) > target/policy-ref-name.txt
 
 .PHONY: run
 run: build  ## Run the policy in local flex
 	@anypoint-cli-v4 pdk patch-gcl -f playground/config/api.yaml -p "spec.policies[0].policyRef.name" -v "$(POLICY_REF_NAME)"
 	@anypoint-cli-v4 pdk patch-gcl -f playground/config/api.yaml -p "spec.policies[0].policyRef.namespace" -v "$(DEFINITION_NAMESPACE)"
-	@anypoint-cli-v4 pdk install-policy --target ./playground/config/custom-policies --path $(BUILD_POLICY_DIR)/$(CRATE_NAME)/implementation/
+	$(call install_local,./playground/config/custom-policies)
 	-docker compose -f ./playground/docker-compose.yaml down
 	docker compose -f ./playground/docker-compose.yaml up
 
@@ -53,14 +70,6 @@ test-unit: ## Run unit tests only (no Docker required)
 .PHONY: test-one
 test-one: build ## Run a single test by name (usage: make test-one TEST=test_name)
 	@cargo test -- --nocapture $(TEST)
-
-.PHONY: publish
-publish: build-asset-files build ## Publish a development version of the policy
-	@anypoint-cli-v4 pdk policy-wasm publish --wasm=$(TARGET_DIR)/$(CRATE_NAME).wasm  --target=$(BUILD_POLICY_DIR)/$(CRATE_NAME) --dev
-
-.PHONY: release
-release: build-asset-files  build ## Publish a release version
-	@anypoint-cli-v4 pdk policy-wasm publish --wasm=$(TARGET_DIR)/$(CRATE_NAME).wasm  --target=$(BUILD_POLICY_DIR)/$(CRATE_NAME)
 
 .PHONY: install-cargo-anypoint
 install-cargo-anypoint:
