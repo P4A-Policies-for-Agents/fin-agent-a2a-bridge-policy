@@ -191,10 +191,10 @@ mod tests {
         // A short safe tag survives; the boundary is 64 characters.
         let safe = "<untrusted-content source=\"fin\" id=a-1.b:c/d>";
         assert_eq!(wrap_untrusted(&format!("{safe}x</untrusted-content>"), 100), format!("{safe}x</untrusted-content>"));
-        let at_cap = format!("<untrusted-content a=\"{}\">", "b".repeat(MAX_OPEN_TAG_LEN - 22));
+        let at_cap = format!("<untrusted-content a=\"{}\">", "b".repeat(MAX_OPEN_TAG_LEN - 24));
         assert_eq!(at_cap.len(), MAX_OPEN_TAG_LEN);
         assert!(wrap_untrusted(&format!("{at_cap}x</untrusted-content>"), 100).starts_with(&at_cap));
-        let over = format!("<untrusted-content a=\"{}\">", "b".repeat(MAX_OPEN_TAG_LEN - 21));
+        let over = format!("<untrusted-content a=\"{}\">", "b".repeat(MAX_OPEN_TAG_LEN - 23));
         assert!(wrap_untrusted(&format!("{over}x</untrusted-content>"), 100).starts_with("<untrusted-content>x"));
     }
 
