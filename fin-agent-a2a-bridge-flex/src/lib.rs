@@ -194,6 +194,13 @@ fn is_agent_card_path(path_only: &str, base: &str) -> bool {
     path_only == AGENT_CARD_PATH || path_only.strip_prefix(base) == Some(AGENT_CARD_PATH)
 }
 
+/// True when the request path is the Fin webhook path, with or without the API base path
+/// prefix. The gateway passes the full `:path` (base path included) to the filter.
+fn is_webhook_path(path_only: &str, base: &str, webhook_path: &str) -> bool {
+    let base = base.trim_end_matches('/');
+    path_only == webhook_path || path_only.strip_prefix(base) == Some(webhook_path)
+}
+
 /// The request filter.
 ///
 /// Order: agent card path first (GET only, served without the version gate or an identity;
@@ -246,7 +253,7 @@ async fn dispatch<S: DataStorage>(rs: RequestState, client: HttpClient, env: &En
         };
     }
     // Fin webhooks are not A2A traffic: handled before classification and the version gate.
-    if path_only == env.settings.webhook_path && method.eq_ignore_ascii_case("POST") {
+    if is_webhook_path(path_only, &env.base_path, &env.settings.webhook_path) && method.eq_ignore_ascii_case("POST") {
         let declared = h.header("content-length").and_then(|v| v.trim().parse::<usize>().ok());
         if declared.is_some_and(|n| n > handlers::webhook::MAX_WEBHOOK_BODY_BYTES) {
             return respond(handlers::webhook::payload_too_large(), Vec::new());
@@ -360,5 +367,24 @@ async fn run<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Reply, A2aE
         Op::GetExtendedAgentCard => Ok(handlers::ok(&call, handlers::card::extended(ctx, ctx.user).await?)),
         // TODO(Task 9): streaming.
         Op::SendStreamingMessage | Op::SubscribeToTask => Err(A2aError::UnsupportedOperation("operation is not available".into())),
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::{is_agent_card_path, is_webhook_path};
+
+    #[test]
+    fn webhook_path_matches_with_and_without_api_base_path() {
+        assert!(is_webhook_path("/fin/webhook", "/", "/fin/webhook"));
+        assert!(is_webhook_path("/fin-agent-a2a-bridge-dev/fin/webhook", "/fin-agent-a2a-bridge-dev/", "/fin/webhook"));
+        assert!(is_webhook_path("/fin-agent-a2a-bridge-dev/fin/webhook", "/fin-agent-a2a-bridge-dev", "/fin/webhook"));
+        assert!(!is_webhook_path("/fin-agent-a2a-bridge-dev/", "/fin-agent-a2a-bridge-dev/", "/fin/webhook"));
+        assert!(!is_webhook_path("/other/fin/webhook", "/fin-agent-a2a-bridge-dev/", "/fin/webhook"));
+    }
+
+    #[test]
+    fn agent_card_path_matches_with_api_base_path() {
+        assert!(is_agent_card_path("/fin-agent-a2a-bridge-dev/.well-known/agent-card.json", "/fin-agent-a2a-bridge-dev/"));
     }
 }
