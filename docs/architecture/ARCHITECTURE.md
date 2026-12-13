@@ -13,11 +13,12 @@ project: `fin-agent-a2a-bridge-definition` (schema) and `fin-agent-a2a-bridge-fl
 2. **A request can wait.** `Timer::sleep` lets a filter hold a request and poll shared
    storage, so a blocking `SendMessage` can dispatch to Fin and wait (bounded) for the
    webhook-written state.
-3. **Streaming.** A policy that answers locally can only send one complete response. The
-   default `streamingMode: relay` holds the response open (upstream heartbeat) and writes
-   Fin events with `write_chunk` as webhooks arrive. This depends on an experimental PDK
-   capability validated by a spike; if it does not hold, the default becomes `buffered`
-   (one SSE body replaying the v1.0 event sequence). Both modes are supported.
+3. **Streaming.** A policy that answers locally can only send one complete response, and
+   real incremental relay failed its gate (spike S5, see
+   `docs/agent-notes/2026-12-13-s5-streaming.md`). Streaming is therefore buffered only:
+   `SendStreamingMessage` and `SubscribeToTask` wait up to 10 s (capped by `maxBlockMs`) and
+   return one SSE body replaying the v1.0 event sequence collected in that window.
+   `SubscribeToTask` lets a client follow a running task across windows.
 4. **Gossip storage hazards.** Remote `DataStorage` is eventually consistent: no
    delete-then-recreate, CAS is local to a replica.
 5. **The webhook may land on a different replica** than the one that handled
@@ -42,7 +43,7 @@ project: `fin-agent-a2a-bridge-definition` (schema) and `fin-agent-a2a-bridge-fl
 | `SendMessage`, task in `INPUT_REQUIRED` | `/fin/reply`; terminal task is rejected as unsupported |
 | skill = procedure / escalate | `/fin/procedures/{id}/run` / `/fin/escalate`, chosen via `message.metadata.skillId`; see [Skills routing](#skills-routing) |
 | blocking vs `returnImmediately` | blocking waits up to `maxBlockMs`, then returns the current task |
-| `SendStreamingMessage`, `SubscribeToTask` | relay or buffered SSE per `streamingMode`; `SubscribeToTask` on a terminal task is unsupported |
+| `SendStreamingMessage`, `SubscribeToTask` | buffered SSE: events collected within a 10 s window (capped by `maxBlockMs`); `SubscribeToTask` on a terminal task is unsupported |
 | `GetTask`, `ListTasks`, `CancelTask` | fold stored events; cancel is a local `CANCELED` marker (Fin has no cancel API) |
 | `*TaskPushNotificationConfig` | Create/Get/List/Delete on per-replica push-config records; see [Push notifications](#push-notifications) |
 | `GetExtendedAgentCard` | public card plus `/fin/capabilities` skills for the caller's user id; see [Agent Card](#agent-card) |
@@ -148,8 +149,8 @@ and follows the normal version and identity rules.
   `http`/`https`), falling back to the bare base path. Those headers are client-controlled and
   used for nothing else; operators should front the gateway with a canonical host.
 - **Capabilities, kept honest:** `streaming` follows the constant
-  `handlers::card::STREAMING_IMPLEMENTED` (false until the streaming task flips it) and the
-  description says so through the same helper; `pushNotifications` is true only when
+  `handlers::card::STREAMING_IMPLEMENTED` (true: buffered streaming) and the
+  description says so through the same helper ("Streaming is buffered ... 10-second window"); `pushNotifications` is true only when
   `pushAllowedHosts` is non-empty; `extendedAgentCard` is true.
 - **Skills:** always `ask` and `escalate`; plus `run_procedure_<id>` for each procedure
   `/fin/capabilities` returns for `discoveryUserId` (none, and no Fin call, when it is unset).
@@ -260,7 +261,7 @@ below 2.14, unknown region, bad enums, inconsistent timings).
 | `taskTtlMs`, `maxBlockMs`, `pollIntervalMs`, `cardTtlMs` | 86400000, 30000, 500, 300000 |
 | `pushAllowedHosts` (`host` or `host:port`; the only push targets) | empty (push disabled) |
 | `maxNewConvPerUserHour` (0 = off) | `0` |
-| `streamingMode` (relay, buffered) | `relay` |
+| `streamingMode` (buffered only; `relay` is rejected) | `buffered` |
 
 ## Identity and errors
 

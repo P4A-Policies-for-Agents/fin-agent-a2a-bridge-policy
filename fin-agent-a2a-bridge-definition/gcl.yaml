@@ -125,11 +125,10 @@ spec:
     streamingMode:
       title: Streaming Mode
       description: >
-        "relay" streams Fin events as they arrive. "buffered" returns one SSE body once
-        the turn settles.
+        Only "buffered" is supported (the default): SendStreamingMessage and SubscribeToTask
+        return one SSE body with the events collected within a 10-second window.
       type: string
       enum:
-        - relay
         - buffered
   required:
     - accessToken
