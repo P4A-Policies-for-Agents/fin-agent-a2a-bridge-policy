@@ -69,7 +69,7 @@ spec:
       default: conversation
     escalatedState:
       title: Escalated State
-      description: A2A task state reported when Fin escalates a conversation to a human. It is kept after Fin closes its side of the conversation, until the user sends a new message or the task is canceled.
+      description: A2A task state reported when Fin escalates a conversation to a human. The task keeps this state after Fin closes its side of the conversation, until the user sends a new message or the task is canceled. In stateless-ask mode, INPUT_REQUIRED is reported as COMPLETED.
       type: string
       enum:
         - input-required

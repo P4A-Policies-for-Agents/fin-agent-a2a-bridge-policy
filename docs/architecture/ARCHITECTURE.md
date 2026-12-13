@@ -53,11 +53,17 @@ Status map: `thinking|replying` to `TASK_STATE_WORKING`; `awaiting_user_reply` t
 `escalatedState`); `resolved|complete` to `TASK_STATE_COMPLETED`, except after an
 escalation (below).
 
-Escalation is sticky: once the event log holds an `escalated` status, a later `resolved` or
-`complete` (Fin closing its side after the handover) does not complete the task. It keeps the
-`escalatedState` state until a user message arrives (the task reopens to `WORKING`, and a
-later close then completes it normally), Fin reports another status (for example `thinking`,
-meaning Fin resumed), or the task is canceled. With `failed` the task is already terminal.
+Escalation is sticky: once the event log holds an `escalated` status the task is held
+escalated, and a later `resolved` or `complete` (Fin closing its side after the handover)
+does not complete it; it keeps the `escalatedState` state. Only a user message lifts the hold
+(the task reopens to `WORKING`, and a later close then completes it normally), or the task is
+canceled. Other Fin statuses after the escalation (`thinking`, `replying`, a reply, ...) show
+their normal state in between but do not lift the hold; on API 2.16+ every Fin reply carries
+`replying`, so Fin's closing words arrive before the close. At the same millisecond a close
+sorts after the escalation. A close stamped earlier than the escalation (clock skew between
+Fin and the gateway) reads as a close before any escalation and completes the task. With
+`failed` the task is already terminal. `stateless-ask` tasks still turn `INPUT_REQUIRED` into
+`COMPLETED`.
 
 ## Skills routing
 
@@ -101,10 +107,10 @@ sanitizer the Agent Card applies (`[A-Za-z0-9_-]{1,64}`). Anything else is `Inva
   The header, user message and escalated status are written idempotently from the claim
   (existing header, deterministic event ids), so a retry also repairs a task whose
   bookkeeping was cut short.
-- **Escalating an already escalated task:** an idempotent no-op. When the task's latest
-  status is `escalated` (from a previous escalate or Fin's webhook), the current task is
-  returned and Fin is not called again; a later `awaiting_user_reply` status re-enables it.
-  A later `resolved` or `complete` does not (see the status map).
+- **Escalating an already escalated task:** an idempotent no-op. While the task is held
+  escalated (from a previous escalate or Fin's webhook; see the status map), the current task
+  is returned and Fin is not called again. Fin's later statuses, including `resolved` and
+  `complete`, do not re-enable it; a user message on the task does.
   The second escalate's text is neither sent to Fin nor recorded. `ask` still works on an
   escalated task (it is `INPUT_REQUIRED` under the default `escalatedState`).
 - **Procedures:** the path is built in one place (`fin::client::procedure_run_path`).
