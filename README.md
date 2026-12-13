@@ -49,3 +49,8 @@ stay out of git:
 
 Expose port 8185 (for example with a tunnel) to receive Fin webhooks at `/fin/webhook`. Only
 do this with the gateway running and the webhook secret set.
+
+Target variables in `.env.local` (copy `.env.example`): `TUNNEL_BASE_URL` for local testing
+through a tunnel to port 8185, and `DEPLOYED_BASE_URL` for a deployed gateway. Test tooling
+reads them to pick where to send requests and which callback URL to register. The policy
+does not read them.
