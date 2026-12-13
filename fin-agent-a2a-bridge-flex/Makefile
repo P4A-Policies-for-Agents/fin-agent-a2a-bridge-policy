@@ -80,8 +80,24 @@ run: build playground-config playground-registration  ## Run the policy in local
 	-docker compose -f ./playground/docker-compose.yaml down
 	docker compose -f ./playground/docker-compose.yaml up
 
+# Integration tests (tests/) run the built policy in Flex local mode on Docker. They need a
+# disconnected registration in tests/config (gitignored, created once below, no credentials).
+FLEX_TEST_IMAGE_VERSION ?= 1.13.0
+TEST_REGISTRATION       := tests/config/registration.yaml
+export PDK_TEST_FLEX_IMAGE_VERSION = $(FLEX_TEST_IMAGE_VERSION)
+
+.PHONY: test-registration
+test-registration: ## Create the disconnected Flex registration for integration tests (no-op if present)
+	@if [ -f $(TEST_REGISTRATION) ]; then echo "test registration: present"; else \
+		tmp=$$(mktemp -d) && \
+		docker run --rm --entrypoint flexctl -v "$$tmp":/out mulesoft/flex-gateway:$(FLEX_TEST_IMAGE_VERSION) \
+			registration create --mode=disconnected --output-directory=/out pdk-test-local >/dev/null && \
+		mv "$$tmp/registration.yaml" $(TEST_REGISTRATION) && chmod 600 $(TEST_REGISTRATION) && \
+		rm -rf "$$tmp" && echo "test registration: created $(TEST_REGISTRATION)"; \
+	fi
+
 .PHONY: test
-test: build ## Run all tests (unit + integration)
+test: build test-registration ## Run all tests (unit + integration; integration needs Docker)
 	@cargo test -- --nocapture
 
 .PHONY: test-unit
@@ -89,7 +105,7 @@ test-unit: ## Run unit tests only (no Docker required)
 	@cargo test --lib -- --nocapture
 
 .PHONY: test-one
-test-one: build ## Run a single test by name (usage: make test-one TEST=test_name)
+test-one: build test-registration ## Run a single test by name (usage: make test-one TEST=test_name)
 	@cargo test -- --nocapture $(TEST)
 
 .PHONY: install-cargo-anypoint

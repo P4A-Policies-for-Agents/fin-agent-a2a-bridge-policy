@@ -201,7 +201,8 @@ mod pipeline {
     /// task without a Fin call and runs the `settle` wait loop, checking that the wait ends at `maxBlockMs` with the task still WORKING.
     /// Runs on local storage (test-build `open_storage`). It does NOT cover the production
     /// composition (new task: Fin call, then wait, on remote storage).
-    // TODO(Task 13): hard-gate integration test with remote storage, assert zero backend requests
+    // Production composition (remote store, Fin call, wait settled by a webhook, zero backend
+    // requests): tests/requests.rs `hard_gate_blocking_send_settled_by_webhook_during_wait`.
     #[test]
     fn send_message_returns_working_when_budget_exhausted() {
         let (mut t, calls) = tester(json!({"maxBlockMs": 1000}));
@@ -234,7 +235,8 @@ mod pipeline {
     /// task without a Fin call and runs the `settle` wait loop, checking that the wait ends as soon as a webhook event completes the task.
     /// Runs on local storage (test-build `open_storage`). It does NOT cover the production
     /// composition (new task: Fin call, then wait, on remote storage).
-    // TODO(Task 13): hard-gate integration test with remote storage, assert zero backend requests
+    // Production composition (remote store, Fin call, wait settled by a webhook, zero backend
+    // requests): tests/requests.rs `hard_gate_blocking_send_settled_by_webhook_during_wait`.
     #[test]
     fn send_message_blocks_until_webhook_event_then_completed() {
         let (mut t, _calls) = tester(json!({"maxBlockMs": 60000}));

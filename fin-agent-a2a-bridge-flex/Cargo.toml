@@ -25,6 +25,12 @@ subtle = "2.5"
 [dev-dependencies]
 pdk-unit = { version = "1.11.0", features = ["experimental", "enable_stop_iteration", "experimental_local_mode"] }
 pdk-test = { version = "1.11.0" }
+# Integration tests (tests/): remote httpmock client, HTTP client, async runtime, and a
+# throwaway TLS certificate generated per run for the in-container Fin TLS terminator.
+httpmock = "0.6"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 
 [profile.release]
 lto = true

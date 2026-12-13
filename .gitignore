@@ -16,3 +16,4 @@ fin-agent-a2a-bridge-flex/playground/config/custom-policies/
 fin-agent-a2a-bridge-definition/target/
 fin-agent-a2a-bridge-flex/playground/config/api.yaml
 fin-agent-a2a-bridge-flex/playground/config/registration.yaml
+fin-agent-a2a-bridge-flex/tests/config/registration.yaml
