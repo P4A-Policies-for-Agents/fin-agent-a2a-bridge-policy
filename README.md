@@ -33,3 +33,19 @@ Publishing and releasing go through the P4A platform only.
 ## License
 
 Apache 2.0, see [LICENSE](LICENSE).
+
+## Local playground
+
+The playground runs the policy in a Flex Gateway container with a WireMock backend. Secrets
+stay out of git:
+
+- `playground/templates/api.yaml` is the tracked template with placeholders.
+- `make playground-config` renders the gitignored `playground/config/api.yaml` from the
+  template, reading `FIN_AGENT_ACCESS_TOKEN`, `FIN_WEBHOOK_SECRET` and `FIN_REGION` from
+  `.env.local` (one directory above the crate). Nothing is printed.
+- `make playground-registration` creates the disconnected Flex registration once, into the
+  gitignored `playground/config/registration.yaml`.
+- `make run` does both, then starts the stack on port 8185 (the Fin API listener).
+
+Expose port 8185 (for example with a tunnel) to receive Fin webhooks at `/fin/webhook`. Only
+do this with the gateway running and the webhook secret set.

@@ -53,8 +53,27 @@ build: build-asset-files ## Builds the policy implementation
 	$(call install_local,$(TARGET_DIR))
 	@echo $(POLICY_REF_NAME) > target/policy-ref-name.txt
 
+# Playground secrets stay out of git: api.yaml is rendered from playground/templates/api.yaml
+# using ../.env.local, and registration.yaml is created once with flexctl. Both are gitignored.
+PLAYGROUND_ENV          ?= ../.env.local
+PLAYGROUND_REGISTRATION := playground/config/registration.yaml
+
+.PHONY: playground-config
+playground-config: ## Render playground/config/api.yaml from the template and .env.local
+	@sh scripts/render-playground-config.sh $(PLAYGROUND_ENV)
+
+.PHONY: playground-registration
+playground-registration: ## Create the disconnected Flex registration once (no-op if present)
+	@if [ -f $(PLAYGROUND_REGISTRATION) ]; then echo "registration: present"; else \
+		tmp=$$(mktemp -d) && \
+		docker run --rm --entrypoint flexctl -v "$$tmp":/out mulesoft/flex-gateway:1.11.0 \
+			registration create --mode=disconnected --output-directory=/out playground-local >/dev/null && \
+		mv "$$tmp/registration.yaml" $(PLAYGROUND_REGISTRATION) && chmod 600 $(PLAYGROUND_REGISTRATION) && \
+		rm -rf "$$tmp" && echo "registration: created $(PLAYGROUND_REGISTRATION)"; \
+	fi
+
 .PHONY: run
-run: build  ## Run the policy in local flex
+run: build playground-config playground-registration  ## Run the policy in local flex
 	@anypoint-cli-v4 pdk patch-gcl -f playground/config/api.yaml -p "spec.policies[0].policyRef.name" -v "$(POLICY_REF_NAME)"
 	@anypoint-cli-v4 pdk patch-gcl -f playground/config/api.yaml -p "spec.policies[0].policyRef.namespace" -v "$(DEFINITION_NAMESPACE)"
 	$(call install_local,./playground/config/custom-policies)

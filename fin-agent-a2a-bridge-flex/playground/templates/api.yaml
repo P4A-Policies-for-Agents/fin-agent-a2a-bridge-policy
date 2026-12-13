@@ -17,3 +17,4 @@ spec:
       config:
         accessToken: "REPLACE_WITH_INTERCOM_ACCESS_TOKEN"
         webhookSecret: "REPLACE_WITH_WEBHOOK_SECRET"
+        region: "REPLACE_WITH_FIN_REGION"
