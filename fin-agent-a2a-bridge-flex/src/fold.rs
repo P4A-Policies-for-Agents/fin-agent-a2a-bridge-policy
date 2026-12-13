@@ -37,17 +37,27 @@ fn sources_metadata(sources: &[Source]) -> Option<serde_json::Value> {
     Some(json!({ "sources": list }))
 }
 
+/// Fin closing its side of the conversation. After an escalation this does not finish the
+/// task: the conversation is with a human, so the task keeps the escalated state.
+fn is_close(status: FinStatus) -> bool {
+    matches!(status, FinStatus::Resolved | FinStatus::Complete)
+}
+
 /// True when the latest status Fin reported for the conversation is `escalated`. Events are
 /// ordered like [`task`]; user messages and statuses after the escalation (a human replying)
-/// do not undo it unless a later status says otherwise.
+/// do not undo it unless a later status says otherwise. A later `resolved` or `complete` is
+/// not such a status (see [`is_close`]).
 pub fn is_escalated(events: &[FinEvent]) -> bool {
     let mut sorted: Vec<&FinEvent> = events.iter().collect();
     sorted.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms).then_with(|| a.id.cmp(&b.id)));
     let mut last = None;
     for ev in sorted {
         match &ev.kind {
-            EventKind::StatusUpdated { status, .. } => last = Some(*status),
-            EventKind::Replied { status: Some(status), .. } => last = Some(*status),
+            EventKind::StatusUpdated { status, .. } | EventKind::Replied { status: Some(status), .. }
+                if !(is_close(*status) && last == Some(FinStatus::Escalated)) =>
+            {
+                last = Some(*status)
+            }
             _ => {}
         }
     }
@@ -57,7 +67,9 @@ pub fn is_escalated(events: &[FinEvent]) -> bool {
 /// Folds the header and every known event into the current A2A `Task`.
 ///
 /// Events are sorted by `(created_at_ms, id)` and de-duped by id; slice order is irrelevant.
-/// Events after a terminal state are ignored. In `stateless-ask` mode the result is never
+/// Events after a terminal state are ignored. After an escalation, a Fin `resolved` or
+/// `complete` keeps the escalated state until a user message arrives, Fin reports another
+/// status, or the task is canceled. In `stateless-ask` mode the result is never
 /// INPUT_REQUIRED (it becomes COMPLETED).
 pub fn task(header: &TaskHeader, events: &[FinEvent], escalated: EscalatedState) -> Task {
     let mut sorted: Vec<&FinEvent> = events.iter().collect();
@@ -70,6 +82,16 @@ pub fn task(header: &TaskHeader, events: &[FinEvent], escalated: EscalatedState)
     let mut artifacts: Vec<Artifact> = Vec::new();
     let mut history: Vec<Message> = Vec::new();
     let mut last_agent: Option<Message> = None;
+    // True from an `escalated` status until a user message or a non-closing status.
+    let mut held = false;
+    let apply = |status: &FinStatus, held: &mut bool| {
+        if *status == FinStatus::Escalated {
+            *held = true;
+        } else if !(*held && is_close(*status)) {
+            *held = false;
+        }
+        map_status(if *held { &FinStatus::Escalated } else { status }, escalated)
+    };
 
     for ev in sorted {
         if is_terminal(state) {
@@ -79,6 +101,7 @@ pub fn task(header: &TaskHeader, events: &[FinEvent], escalated: EscalatedState)
         match &ev.kind {
             EventKind::UserMessage { message_id, text } => {
                 state = TaskState::Working;
+                held = false;
                 history.push(Message {
                     message_id: message_id.clone(),
                     context_id: Some(task_id.clone()),
@@ -90,7 +113,7 @@ pub fn task(header: &TaskHeader, events: &[FinEvent], escalated: EscalatedState)
             }
             EventKind::Replied { body, format, sources, status } => {
                 state = match status {
-                    Some(s) => map_status(s, escalated),
+                    Some(s) => apply(s, &mut held),
                     None => TaskState::Working,
                 };
                 let part = Part {
@@ -115,7 +138,7 @@ pub fn task(header: &TaskHeader, events: &[FinEvent], escalated: EscalatedState)
                 last_agent = Some(msg.clone());
                 history.push(msg);
             }
-            EventKind::StatusUpdated { status, .. } => state = map_status(status, escalated),
+            EventKind::StatusUpdated { status, .. } => state = apply(status, &mut held),
             EventKind::CsatRequested => {}
             EventKind::Canceled => state = TaskState::Canceled,
         }
@@ -227,6 +250,10 @@ mod tests {
         assert!(!is_escalated(&[status("s", 2, FinStatus::Escalated), status("a", 5, FinStatus::AwaitingUserReply)]));
         assert!(is_escalated(&[replied("r", 3, "bye", Some(FinStatus::Escalated))]));
         assert!(!is_escalated(&[status("s", 2, FinStatus::Escalated), replied("r", 3, "hi", None), replied("q", 4, "yo", Some(FinStatus::AwaitingUserReply))]));
+        // Fin closing its side after the handover does not undo the escalation.
+        assert!(is_escalated(&[status("s", 2, FinStatus::Escalated), status("c", 3, FinStatus::Resolved)]));
+        assert!(is_escalated(&[status("s", 2, FinStatus::Escalated), replied("c", 3, "bye", Some(FinStatus::Complete))]));
+        assert!(!is_escalated(&[status("c", 3, FinStatus::Resolved)]));
     }
 
     fn user(id: &str, at: u64, text: &str) -> FinEvent {
@@ -356,6 +383,100 @@ mod tests {
     fn same_timestamp_ties_break_by_id() {
         let evs = vec![status("b", 2_000, FinStatus::Complete), status("a", 2_000, FinStatus::Thinking)];
         assert_eq!(task(&header(), &evs, ESC).status.state, TaskState::Completed);
+    }
+
+    #[test]
+    fn escalate_then_resolved_or_complete_stays_input_required() {
+        for closing in [FinStatus::Resolved, FinStatus::Complete] {
+            let evs = vec![
+                user("e1", 1_500, "help"),
+                status("e2", 2_000, FinStatus::Escalated),
+                status("e3", 3_000, closing),
+            ];
+            let t = task(&header(), &evs, ESC);
+            assert_eq!(t.status.state, TaskState::InputRequired, "{closing:?}");
+            let r = replied("e4", 4_000, "closing words", Some(closing));
+            let mut with_reply = evs.clone();
+            with_reply.push(r);
+            assert_eq!(task(&header(), &with_reply, ESC).status.state, TaskState::InputRequired, "replied {closing:?}");
+        }
+        // The escalation can also arrive on a reply.
+        let evs = vec![replied("e1", 2_000, "a human will help", Some(FinStatus::Escalated)), status("e2", 3_000, FinStatus::Resolved)];
+        assert_eq!(task(&header(), &evs, ESC).status.state, TaskState::InputRequired);
+    }
+
+    #[test]
+    fn escalate_failed_then_resolved_stays_failed() {
+        let evs = vec![status("e1", 2_000, FinStatus::Escalated), status("e2", 3_000, FinStatus::Resolved)];
+        assert_eq!(task(&header(), &evs, EscalatedState::Failed).status.state, TaskState::Failed);
+    }
+
+    #[test]
+    fn resolved_without_escalation_is_completed() {
+        let evs = vec![user("e1", 1_500, "hi"), status("e2", 2_000, FinStatus::Resolved)];
+        assert_eq!(task(&header(), &evs, ESC).status.state, TaskState::Completed);
+    }
+
+    #[test]
+    fn escalate_then_cancel_is_canceled() {
+        let evs = vec![
+            status("e1", 2_000, FinStatus::Escalated),
+            status("e2", 3_000, FinStatus::Resolved),
+            ev("e3", 4_000, EventKind::Canceled),
+        ];
+        assert_eq!(task(&header(), &evs, ESC).status.state, TaskState::Canceled);
+        let evs = vec![status("e1", 2_000, FinStatus::Escalated), ev("e3", 4_000, EventKind::Canceled)];
+        assert_eq!(task(&header(), &evs, ESC).status.state, TaskState::Canceled);
+    }
+
+    #[test]
+    fn user_message_after_escalation_lifts_the_hold() {
+        // The existing reopen rule applies (user message -> Working); a Resolved after it is a
+        // new close by Fin and completes the task.
+        let evs = vec![
+            status("e1", 2_000, FinStatus::Escalated),
+            user("e2", 3_000, "one more thing"),
+            status("e3", 4_000, FinStatus::Resolved),
+        ];
+        assert_eq!(task(&header(), &evs[..2], ESC).status.state, TaskState::Working);
+        assert_eq!(task(&header(), &evs, ESC).status.state, TaskState::Completed);
+    }
+
+    #[test]
+    fn other_statuses_after_escalation_keep_their_mapping() {
+        let evs = vec![status("e1", 2_000, FinStatus::Escalated), status("e2", 3_000, FinStatus::Thinking)];
+        assert_eq!(task(&header(), &evs, ESC).status.state, TaskState::Working);
+        // Fin resumed, so a later close is a normal close.
+        let evs = vec![
+            status("e1", 2_000, FinStatus::Escalated),
+            status("e2", 3_000, FinStatus::Thinking),
+            status("e3", 4_000, FinStatus::Resolved),
+        ];
+        assert_eq!(task(&header(), &evs, ESC).status.state, TaskState::Completed);
+    }
+
+    #[test]
+    fn stateless_escalated_then_resolved_is_completed() {
+        let mut h = header();
+        h.mode = Mode::StatelessAsk;
+        let evs = vec![status("e1", 2_000, FinStatus::Escalated), status("e2", 3_000, FinStatus::Resolved)];
+        assert_eq!(task(&h, &evs, ESC).status.state, TaskState::Completed);
+        assert_eq!(task(&h, &evs, EscalatedState::Failed).status.state, TaskState::Failed);
+    }
+
+    #[test]
+    fn stream_after_escalation_emits_no_completion_for_a_later_resolved() {
+        let escalated = vec![user("e0", 1_500, "help"), status("e1", 2_000, FinStatus::Escalated)];
+        let mut closed = escalated.clone();
+        closed.push(status("e2", 3_000, FinStatus::Resolved));
+        let before = task(&header(), &escalated, ESC);
+        let after = task(&header(), &closed, ESC);
+        assert_eq!(before.status.state, TaskState::InputRequired);
+        let out = stream_events(Some(&before), &after);
+        assert!(
+            !out.iter().any(|e| matches!(e, StreamResponse::StatusUpdate(s) if s.status.state == TaskState::Completed)),
+            "{out:?}"
+        );
     }
 
     #[test]

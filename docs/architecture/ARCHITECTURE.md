@@ -50,7 +50,14 @@ project: `fin-agent-a2a-bridge-definition` (schema) and `fin-agent-a2a-bridge-fl
 
 Status map: `thinking|replying` to `TASK_STATE_WORKING`; `awaiting_user_reply` to
 `TASK_STATE_INPUT_REQUIRED`; `escalated` to `INPUT_REQUIRED` or `FAILED` (config
-`escalatedState`); `resolved|complete` to `TASK_STATE_COMPLETED`.
+`escalatedState`); `resolved|complete` to `TASK_STATE_COMPLETED`, except after an
+escalation (below).
+
+Escalation is sticky: once the event log holds an `escalated` status, a later `resolved` or
+`complete` (Fin closing its side after the handover) does not complete the task. It keeps the
+`escalatedState` state until a user message arrives (the task reopens to `WORKING`, and a
+later close then completes it normally), Fin reports another status (for example `thinking`,
+meaning Fin resumed), or the task is canceled. With `failed` the task is already terminal.
 
 ## Skills routing
 
@@ -97,6 +104,7 @@ sanitizer the Agent Card applies (`[A-Za-z0-9_-]{1,64}`). Anything else is `Inva
 - **Escalating an already escalated task:** an idempotent no-op. When the task's latest
   status is `escalated` (from a previous escalate or Fin's webhook), the current task is
   returned and Fin is not called again; a later `awaiting_user_reply` status re-enables it.
+  A later `resolved` or `complete` does not (see the status map).
   The second escalate's text is neither sent to Fin nor recorded. `ask` still works on an
   escalated task (it is `INPUT_REQUIRED` under the default `escalatedState`).
 - **Procedures:** the path is built in one place (`fin::client::procedure_run_path`).

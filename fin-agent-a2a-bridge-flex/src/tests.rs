@@ -1467,6 +1467,20 @@ mod pipeline {
         assert_eq!(calls_to(&calls, "/fin/escalate").len(), 2);
     }
 
+    #[test]
+    fn escalated_task_stays_input_required_after_fin_resolves() {
+        let (mut t, calls) = tester(json!({}));
+        let id = start_task(&mut t, "m0");
+        send_skill(&mut t, "alice", "m1", Some(&id), "escalate");
+        inject(&mut t, &id, 4_000_000_000_000, status_event(FinStatus::Resolved));
+        t.sleep(Duration::from_secs(5));
+        // Fin closed its side after the handover: the task is still with a human, and a
+        // second escalate is still a no-op.
+        let r = send_skill(&mut t, "alice", "m2", Some(&id), "escalate");
+        assert_eq!(state_of(&body(&r)["result"]["task"]), "TASK_STATE_INPUT_REQUIRED");
+        assert_eq!(calls_to(&calls, "/fin/escalate").len(), 1);
+    }
+
     // ---- Skills routing (Task 12) --------------------------------------------------------
     // All of these run on LOCAL storage (test-build `open_storage`), like the other
     // SendMessage pipeline tests; remote-storage behavior is Task 13's gate. The ownership
