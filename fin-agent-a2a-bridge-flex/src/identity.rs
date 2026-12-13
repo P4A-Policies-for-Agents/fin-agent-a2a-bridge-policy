@@ -2,8 +2,7 @@
 //! Caller identity: resolves the Fin `user.id` from the request.
 //!
 //! `userIdExpr` is a plain string property (not `format: dataweave`), so the gateway does
-//! not evaluate it. The policy supports the header-selector subset of the expression
-//! language, which covers the documented default:
+//! not evaluate it. The policy supports a small subset of the expression language:
 //!
 //! - `authentication.principal` (default): the principal set by an upstream authentication
 //!   policy. A client cannot write it.

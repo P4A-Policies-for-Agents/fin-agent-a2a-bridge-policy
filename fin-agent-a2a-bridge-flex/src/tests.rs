@@ -456,6 +456,7 @@ mod pipeline {
         );
         assert!(body(&r)["result"].is_object(), "{}", body(&r));
         let seen = calls.borrow();
+        assert!(!seen.is_empty(), "no Fin call was made");
         assert!(seen.iter().all(|(_, b)| b.is_null() || b["user"]["id"] == "alice"), "{seen:?}");
     }
 
@@ -465,6 +466,36 @@ mod pipeline {
         let r = t.request(rpc_as(Some("mallory"), "SendMessage", send_params("m1", None, true)));
         assert_eq!(rpc_error_code(&r), -32602);
         assert!(calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn principal_default_rejects_http_json_without_principal() {
+        let (mut t, calls) = default_identity_tester();
+        let r = t.request(
+            UnitHttpRequest::post()
+                .with_path("/message:send")
+                .with_header("a2a-version", "1.0")
+                .with_header("content-type", "application/json")
+                .with_header("x-user-id", "mallory")
+                .with_body(send_params("m1", None, true).to_string()),
+        );
+        assert_eq!(r.status_code(), 400);
+        assert!(calls.borrow().is_empty());
+    }
+
+    /// Ruling I4 under the new default: the public card and the signed webhook need no principal.
+    #[test]
+    fn principal_default_leaves_card_and_webhook_unauthenticated() {
+        let (mut t, _) = default_identity_tester();
+        let card = t.request(card_request());
+        assert_eq!(card.status_code(), 200, "card needs no principal");
+        let payload = json!({
+            "event_name": "fin_status_updated", "conversation_id": "c1",
+            "status": "complete", "created_at_ms": 5
+        })
+        .to_string();
+        assert_eq!(t.request(webhook_req(&payload, Some(webhook_sig(&payload)))).status_code(), 200);
+        assert_eq!(t.request(webhook_req(&payload, None)).status_code(), 401);
     }
 
     fn fin_429(_path: &str, _body: &Value) -> UnitHttpResponse {

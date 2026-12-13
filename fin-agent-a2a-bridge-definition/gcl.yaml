@@ -79,8 +79,12 @@ spec:
       title: User Id Expression
       description: >
         Where the Fin user id comes from. Defaults to authentication.principal, the principal
-        set by an upstream authentication policy (for example JWT validation or client-id
-        enforcement); a client cannot write it. A request without a principal is rejected.
+        set by an upstream authentication policy (for example the subject set by JWT
+        validation); a client cannot write it. The principal must be a stable, non-secret,
+        per-end-user identifier: it is sent to Fin as user.id and used in storage keys. An
+        application-level principal merges all users of that app into one Fin user, and a
+        raw credential must never be the principal. A request without a principal, or with a
+        blank, over-long (more than 256 characters) or control-character principal, is rejected.
         Opt-in alternative: attributes.headers['<header-name>'] (for example
         attributes.headers['x-user-id']). Trust note for the header form: the gateway does not
         strip the header, so a trusted upstream policy must set or overwrite it; a

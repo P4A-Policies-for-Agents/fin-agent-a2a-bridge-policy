@@ -277,8 +277,12 @@ The caller identity maps to the Fin `user.id`; only the User role is supported. 
 owner-scoped: operations on another user's task yield `TaskNotFound` (no existence leak).
 
 **Trust model:** by default (`userIdExpr` = `authentication.principal`) the caller is the
-principal set by an upstream authentication policy (for example JWT validation or client-id
-enforcement) and read through the PDK `Authentication` injectable. A client cannot write it. A
+principal set by an upstream authentication policy (for example the `sub` set by JWT
+validation) and read through the PDK `Authentication` injectable. A client cannot write it.
+The principal must be a stable, non-secret, per-end-user identifier: it is sent to Fin as
+`user.id` and used in storage keys. An application-level principal (for example a client
+application id) merges all users of that app into one Fin user with shared tasks and
+conversation cap, and a raw credential must never be the principal. A
 request with no principal, or a blank, over-long or control-character one, is rejected as
 missing identity; there is no fallback to a header, so a spoofed header is never consulted.
 Operators can opt in to a header with `attributes.headers['<name>']` (for example

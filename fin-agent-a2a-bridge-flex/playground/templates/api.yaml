@@ -18,3 +18,6 @@ spec:
         accessToken: "REPLACE_WITH_INTERCOM_ACCESS_TOKEN"
         webhookSecret: "REPLACE_WITH_WEBHOOK_SECRET"
         region: "REPLACE_WITH_FIN_REGION"
+        # Local playground only: it has no authentication policy, so the caller id is read from
+        # a header. Never use the header form unless a trusted upstream policy sets it.
+        userIdExpr: "attributes.headers['x-user-id']"
