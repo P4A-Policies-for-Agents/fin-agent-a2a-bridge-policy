@@ -78,12 +78,16 @@ spec:
     userIdExpr:
       title: User Id Expression
       description: >
-        Expression that resolves the Fin user id from the caller identity. Defaults to
-        the x-user-id request header. Trust note: the gateway does not strip this header,
-        so a trusted upstream policy (for example an authentication policy) must set or
-        overwrite it. A client-supplied value is impersonation of another Fin user.
+        Where the Fin user id comes from. Defaults to authentication.principal, the principal
+        set by an upstream authentication policy (for example JWT validation or client-id
+        enforcement); a client cannot write it. A request without a principal is rejected.
+        Opt-in alternative: attributes.headers['<header-name>'] (for example
+        attributes.headers['x-user-id']). Trust note for the header form: the gateway does not
+        strip the header, so a trusted upstream policy must set or overwrite it; a
+        client-supplied value is impersonation of another Fin user. There is no fallback
+        between the two sources.
       type: string
-      default: "attributes.headers['x-user-id']"
+      default: "authentication.principal"
     discoveryUserId:
       title: Discovery User Id
       description: Fin user id used to read capabilities for the public Agent Card.

@@ -24,6 +24,7 @@ mod tests;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
+use pdk::authentication::{Authentication, AuthenticationHandler};
 use pdk::data_storage::{DataStorage, DataStorageBuilder};
 use pdk::hl::timer::{Clock, Timer};
 use pdk::hl::*;
@@ -141,7 +142,7 @@ async fn configure(
     let config: Config = serde_json::from_slice(&bytes)
         .map_err(|e| anyhow!("Failed to parse policy configuration: {e}"))?;
     let settings = Settings::from_config(&config).map_err(|e| anyhow!("Invalid configuration: {e}"))?;
-    identity::header_name(&settings.user_id_expr).map_err(|e| anyhow!("Invalid configuration: {e}"))?;
+    identity::source(&settings.user_id_expr).map_err(|e| anyhow!("Invalid configuration: {e}"))?;
     let fin = fin::client::fin_service(&settings).map_err(|e| anyhow!("Invalid configuration: {e}"))?;
     let push_targets = handlers::push::targets(&settings).map_err(|e| anyhow!("Invalid configuration: {e}"))?;
     let ttl = u32::try_from(settings.task_ttl_ms).unwrap_or(u32::MAX);
@@ -168,7 +169,7 @@ async fn configure(
         env.replica_id
     );
 
-    let filter = on_request(|rs, client| dispatch(rs, client, &env));
+    let filter = on_request(|rs, client, auth: Authentication| dispatch(rs, client, auth, &env));
     launcher.launch(filter).await?;
     Ok(())
 }
@@ -205,7 +206,7 @@ fn is_webhook_path(path_only: &str, base: &str, webhook_path: &str) -> bool {
 /// other methods pass through), the webhook path, then
 /// A2A classification, the body-size cap, the version gate on the classified binding, the
 /// caller identity, and the operation handler.
-async fn dispatch<S: DataStorage>(rs: RequestState, client: HttpClient, env: &Env<S>) -> Flow<()> {
+async fn dispatch<S: DataStorage>(rs: RequestState, client: HttpClient, auth: Authentication, env: &Env<S>) -> Flow<()> {
     let headers_state = rs.into_headers_state().await;
     let h = headers_state.handler();
     let method = h.header(":method").unwrap_or_default();
@@ -291,7 +292,11 @@ async fn dispatch<S: DataStorage>(rs: RequestState, client: HttpClient, env: &En
         return respond_error(&A2aError::PayloadTooLarge, binding, None);
     }
     let version_header = h.header(&VERSION_HEADER.to_ascii_lowercase());
-    let identity = identity::resolve_user(&env.settings, |n| h.header(n));
+    let identity = identity::resolve_user(
+        &env.settings,
+        |n| h.header(n),
+        auth.authentication().and_then(|a| a.principal),
+    );
 
     let state = headers_state.into_headers_body_state().await;
     let body = state.handler().body();

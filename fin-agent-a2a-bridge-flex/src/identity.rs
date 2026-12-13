@@ -5,7 +5,10 @@
 //! not evaluate it. The policy supports the header-selector subset of the expression
 //! language, which covers the documented default:
 //!
-//! - `attributes.headers['x-user-id']` / `attributes.headers["x-user-id"]`
+//! - `authentication.principal` (default): the principal set by an upstream authentication
+//!   policy. A client cannot write it.
+//! - `attributes.headers['x-user-id']` (explicit opt-in; client-controlled unless a trusted
+//!   upstream policy overwrites it) / `attributes.headers["x-user-id"]`
 //! - `attributes.headers.x_user_id` (dot form, for names that are plain identifiers)
 //! - any of the above wrapped as `#[ ... ]`
 //!
@@ -26,7 +29,7 @@ pub fn header_name(expr: &str) -> Result<String, String> {
         .unwrap_or(e);
     let unsupported = || {
         format!(
-            "userIdExpr '{e}' is not supported: use attributes.headers['<header-name>']"
+            "userIdExpr '{e}' is not supported: use authentication.principal or attributes.headers['<header-name>']"
         )
     };
     let rest = e.strip_prefix("attributes.headers").ok_or_else(unsupported)?;
@@ -55,11 +58,44 @@ pub fn header_name(expr: &str) -> Result<String, String> {
     }
 }
 
-/// The caller's user id, or `None` when the selected header is absent, blank, too long or
-/// contains control characters. `header` looks up a request header by lower-case name.
-pub fn resolve_user(settings: &Settings, header: impl Fn(&str) -> Option<String>) -> Option<String> {
-    let name = header_name(&settings.user_id_expr).ok()?;
-    let value = header(&name)?;
+/// Where the caller id comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// The principal set by an upstream authentication policy; clients cannot write it.
+    Principal,
+    /// A request header (lower-cased name). Opt-in: the client controls it unless a trusted
+    /// upstream policy overwrites it.
+    Header(String),
+}
+
+/// Parses `userIdExpr` into its source, or an error naming the unsupported form.
+pub fn source(expr: &str) -> Result<Source, String> {
+    let e = expr.trim();
+    let inner = e
+        .strip_prefix("#[")
+        .and_then(|r| r.strip_suffix(']'))
+        .map(str::trim)
+        .unwrap_or(e);
+    if inner == "authentication.principal" {
+        return Ok(Source::Principal);
+    }
+    header_name(e).map(Source::Header)
+}
+
+/// The caller's user id, or `None` when the selected source yields nothing, or a blank, too
+/// long or control-character value. There is no fallback between sources: with the default
+/// (`authentication.principal`) a client-supplied header is never consulted.
+/// `header` looks up a request header by lower-case name; `principal` is the authentication
+/// principal set by an upstream policy.
+pub fn resolve_user(
+    settings: &Settings,
+    header: impl Fn(&str) -> Option<String>,
+    principal: Option<String>,
+) -> Option<String> {
+    let value = match source(&settings.user_id_expr).ok()? {
+        Source::Principal => principal?,
+        Source::Header(name) => header(&name)?,
+    };
     let value = value.trim();
     if value.is_empty() || value.len() > MAX_USER_ID_LEN || value.chars().any(char::is_control) {
         return None;
@@ -82,6 +118,56 @@ mod tests {
             assert_eq!(header_name(e).unwrap(), "x-user-id", "{e}");
         }
         assert_eq!(header_name("attributes.headers.client_id").unwrap(), "client_id");
+    }
+
+    fn settings(expr: &str) -> Settings {
+        let mut c = serde_json::json!({"accessToken": "t", "webhookSecret": "w"});
+        if !expr.is_empty() {
+            c["userIdExpr"] = expr.into();
+        }
+        let config: crate::generated::config::Config = serde_json::from_value(c).expect("config");
+        Settings::from_config(&config).expect("settings")
+    }
+
+    fn spoofed(name: &str) -> Option<String> {
+        (name == "x-user-id").then(|| "mallory".to_string())
+    }
+
+    #[test]
+    fn authentication_expression_parses() {
+        for e in ["authentication.principal", " authentication.principal ", "#[authentication.principal]"] {
+            assert_eq!(source(e).unwrap(), Source::Principal, "{e}");
+        }
+        assert_eq!(source("attributes.headers['x-user-id']").unwrap(), Source::Header("x-user-id".into()));
+        assert!(source("authentication.client_id").is_err());
+    }
+
+    #[test]
+    fn default_source_is_authentication_principal() {
+        let s = settings("");
+        assert_eq!(source(&s.user_id_expr).unwrap(), Source::Principal);
+        assert_eq!(resolve_user(&s, spoofed, Some("alice".into())).as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn spoofed_header_without_principal_is_rejected_by_default() {
+        assert_eq!(resolve_user(&settings(""), spoofed, None), None);
+    }
+
+    #[test]
+    fn header_opt_in_still_resolves_from_header() {
+        let s = settings("attributes.headers['x-user-id']");
+        assert_eq!(resolve_user(&s, spoofed, None).as_deref(), Some("mallory"));
+        // The principal is not a fallback for the header form either.
+        assert_eq!(resolve_user(&s, |_| None, Some("alice".into())), None);
+    }
+
+    #[test]
+    fn blank_or_oversize_principal_rejected() {
+        let s = settings("");
+        for p in [String::new(), "   ".into(), "a".repeat(MAX_USER_ID_LEN + 1), "al\nice".into()] {
+            assert_eq!(resolve_user(&s, spoofed, Some(p.clone())), None, "{p:?}");
+        }
     }
 
     #[test]

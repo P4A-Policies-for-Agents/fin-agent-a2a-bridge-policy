@@ -56,6 +56,9 @@ mod pipeline {
             "webhookSecret": "whsec-123",
             "maxBlockMs": 2000,
             "pollIntervalMs": 500,
+            // Most pipeline tests identify the caller by header; the default (principal) is
+            // exercised by the `principal_*` tests, which override this.
+            "userIdExpr": "attributes.headers['x-user-id']",
         });
         if let (Some(base), Some(more)) = (c.as_object_mut(), extra.as_object()) {
             base.extend(more.clone());
@@ -427,6 +430,41 @@ mod pipeline {
         let retry: u32 = r.header("retry-after").expect("retry-after header").parse().unwrap();
         assert!((1..=3600).contains(&retry));
         assert_eq!(calls.borrow().len(), 2);
+    }
+
+    fn principal(p: &str) -> pdk::authentication::AuthenticationData {
+        pdk::authentication::AuthenticationData { principal: Some(p.to_string()), ..Default::default() }
+    }
+
+    /// Default config (no `userIdExpr` override): the caller is the authentication principal.
+    fn default_identity_tester() -> (UnitTest, Calls) {
+        let (b, calls) = builder_with(json!({}), Rc::new(echo_ack));
+        let b = b.with_config(
+            json!({"accessToken": TOKEN, "webhookSecret": "whsec-123", "maxBlockMs": 2000, "pollIntervalMs": 500})
+                .to_string(),
+        );
+        (b.with_entrypoint(crate::configure), calls)
+    }
+
+    #[test]
+    fn principal_default_resolves_caller_and_ignores_header() {
+        let (mut t, calls) = default_identity_tester();
+        let r = t.request(
+            rpc_as(None, "SendMessage", send_params("m1", None, true))
+                .with_header("x-user-id", "mallory")
+                .with_authentication_data(principal("alice")),
+        );
+        assert!(body(&r)["result"].is_object(), "{}", body(&r));
+        let seen = calls.borrow();
+        assert!(seen.iter().all(|(_, b)| b.is_null() || b["user"]["id"] == "alice"), "{seen:?}");
+    }
+
+    #[test]
+    fn principal_default_rejects_spoofed_header_without_principal() {
+        let (mut t, calls) = default_identity_tester();
+        let r = t.request(rpc_as(Some("mallory"), "SendMessage", send_params("m1", None, true)));
+        assert_eq!(rpc_error_code(&r), -32602);
+        assert!(calls.borrow().is_empty());
     }
 
     fn fin_429(_path: &str, _body: &Value) -> UnitHttpResponse {

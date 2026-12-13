@@ -257,7 +257,7 @@ below 2.14, unknown region, bad enums, inconsistent timings).
 | `responseFormat` (html, markdown) | unset: `response_format` is omitted from Fin requests and Fin's default applies (an explicit value can be refused as plan-restricted) |
 | `mode` (conversation, stateless-ask) | `conversation` |
 | `escalatedState` (input-required, failed) | `input-required` |
-| `userIdExpr`, `discoveryUserId` | caller header, none |
+| `userIdExpr` (`authentication.principal` or `attributes.headers['<name>']`), `discoveryUserId` | `authentication.principal`, none |
 | `taskTtlMs`, `maxBlockMs`, `pollIntervalMs`, `cardTtlMs` | 86400000, 30000, 500, 300000 |
 | `pushAllowedHosts` (`host` or `host:port`; the only push targets) | empty (push disabled) |
 | `maxNewConvPerUserHour` (0 = off) | `0` |
@@ -268,11 +268,15 @@ below 2.14, unknown region, bad enums, inconsistent timings).
 The caller identity maps to the Fin `user.id`; only the User role is supported. Tasks are
 owner-scoped: operations on another user's task yield `TaskNotFound` (no existence leak).
 
-**Trust note:** the default `userIdExpr` reads the `x-user-id` request header, and the
-gateway does not strip that header. A trusted upstream policy (for example an
-authentication policy earlier in the chain) must set or overwrite it. If clients can send
-it directly, a client-supplied value impersonates another Fin user and grants access to
-that user's tasks.
+**Trust model:** by default (`userIdExpr` = `authentication.principal`) the caller is the
+principal set by an upstream authentication policy (for example JWT validation or client-id
+enforcement) and read through the PDK `Authentication` injectable. A client cannot write it. A
+request with no principal, or a blank, over-long or control-character one, is rejected as
+missing identity; there is no fallback to a header, so a spoofed header is never consulted.
+Operators can opt in to a header with `attributes.headers['<name>']` (for example
+`attributes.headers['x-user-id']`). The gateway does not strip that header, so a trusted
+upstream policy must set or overwrite it; if clients can send it directly, a client-supplied
+value impersonates another Fin user and grants access to that user's tasks.
 Fin 401/403 map to an upstream-auth error, 404 to `TaskNotFound` (`-32001`), 429 to a
 rate-limit error with `Retry-After`, and 5xx/timeouts to an internal error whose
 `ErrorInfo.reason` names the cause.

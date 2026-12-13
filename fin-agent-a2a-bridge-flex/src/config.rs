@@ -14,7 +14,7 @@ pub const DEFAULT_TASK_TTL_MS: u64 = 86_400_000;
 pub const DEFAULT_MAX_BLOCK_MS: u64 = 30_000;
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 500;
 pub const DEFAULT_CARD_TTL_MS: u64 = 300_000;
-const DEFAULT_USER_ID_EXPR: &str = "attributes.headers['x-user-id']";
+const DEFAULT_USER_ID_EXPR: &str = "authentication.principal";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
