@@ -1,0 +1,98 @@
+# Limitations and known gaps
+
+Each item says whether it comes from the design, from Fin, or is simply unverified.
+
+## Protocol
+
+- **Buffered streaming only.** Streams cover at most 10 s, and all events arrive together at
+  the end. There is no incremental relay. See
+  [decisions.md](decisions.md#adr-1-relay-streaming-dropped).
+- **No `final` flag** on stream status updates. This is correct for A2A v1.0, but clients
+  built for v0.3 may wait for `final` and never see it. They must treat the closed connection
+  as the end of the stream. See [streaming-and-push.md](streaming-and-push.md#event-shapes).
+- **The leading `task` event of a stream has no artifacts.** The answer follows in
+  `artifactUpdate` events.
+- **A2A v1.0 only.** v0.3 method names and requests without `A2A-Version: 1.0` are refused.
+  See [a2a-operations.md](a2a-operations.md#version-negotiation).
+- **Text only.** Text parts are joined with newlines and sent to Fin. File and data parts are
+  ignored, and a message with no text part is rejected.
+- **`contextId` alone does not continue a task.** Without `taskId`, a message starts a new
+  task even if it carries a known `contextId`. Send `taskId` to follow up.
+- Only `configuration.returnImmediately` is read. Other `configuration` fields are ignored.
+
+## Fin
+
+- **No real cancel.** `CancelTask` only stops the bridge from tracking the task. The Fin
+  conversation carries on in Intercom.
+- **Context crosses tasks on Fin's side.** Fin keeps context across all conversations of
+  the same user id. The bridge isolates tasks per owner, but Fin may refer to an earlier
+  task's content in a new one.
+- **HTML answers.** Fin answers in HTML with citation markup by default. `responseFormat` can
+  change this, but some plans refuse an explicit value.
+- **Answers are often split.** One turn can produce several replies, for example an answer
+  followed by a closing question. `status.message` is only the last of them. Read `history`
+  or `artifacts` for the full answer.
+- **Procedures are unverified.** No workspace tested so far had procedures, so the
+  capabilities entry shape and the `/fin/procedures/{id}/run` endpoint are assumptions. See
+  [fin-integration.md](fin-integration.md#procedures).
+- **The escalation outcome is invisible.** The task only shows that Fin accepted the
+  escalation, not whether a human picked it up. Live, Fin accepted the escalation call (2xx)
+  and closed its side about 10 s later. A human handover in the Intercom inbox was not
+  observed end to end.
+- **Webhook payload versions.** Which payload shape Intercom sends (2.15 or 2.16+) is decided
+  on the Intercom side. The parser accepts both. How the shape is chosen was not verified.
+
+## Timing
+
+- **Long blocking calls are unverified.** Blocking `SendMessage` calls of 16.8 s and 31.5 s
+  completed on a deployed gateway. Past about 31 s the gateway or an intermediate proxy may
+  cut the response. Use `returnImmediately` and polling or push for long tasks.
+- **Configuration changes are slow to apply.** They took about 40 to 47 s to take effect on a
+  deployed gateway.
+- **Replication delay between replicas is unmeasured.** A webhook that lands on another
+  replica becomes visible after gossip. The polling wait tolerates that, but the delay itself
+  has not been measured.
+
+## State
+
+- **Clock skew.** Fin events carry Fin's timestamps and local events carry the gateway clock.
+  A large skew can misorder a user message and a Fin reply. See
+  [state-and-storage.md](state-and-storage.md#consequences).
+- **Same-millisecond close.** A user message in the same millisecond as Fin's close, on a
+  task that is not escalated, is ignored: the close completes the task first.
+- **TTL.** All state expires after `taskTtlMs`. There is no explicit delete, and no archive.
+- **Unknown conversations.** Webhook events for conversations the bridge did not start are
+  stored until the TTL.
+- **ListTasks cost** grows with the number of tasks the user has within the TTL. Every task
+  is folded on each call.
+- **Not encrypted at rest.** Task content and push credentials sit in the gateway store in
+  clear text.
+
+## Push
+
+- **Pushes carry status, not artifacts.** Call `GetTask` after a settled push to read the
+  answer.
+- **Duplicate pushes.** One push per new webhook event, even when the state did not change
+  (for example `WORKING`, `WORKING`, `INPUT_REQUIRED`). Fin redeliveries that land on another
+  replica push again.
+- **One attempt, 2 s timeout.** There are no retries, and the 2 s are added to the webhook
+  reply.
+- **Local changes do not push.** A cancel, the user's own message and a bridge-recorded
+  escalation send no push.
+- **Dead configs.** A config whose host was removed from `pushAllowedHosts` is still listed,
+  but it is never delivered.
+- At most 5 configs per task.
+
+## Limits and guards
+
+- **The rate cap is best-effort.** `maxNewConvPerUserHour` sums per-replica counters, and the
+  counts converge through gossip. Concurrent replicas can briefly allow more than the cap.
+  Storage errors fail open.
+- **Escalation retries can double-escalate.** A user-only escalation (no task) is guarded
+  by a claim record. A retry after 30 s, while the first call's outcome was never recorded,
+  calls Fin again. Two replicas retrying at the same moment can both call Fin, because a
+  claim is only atomic within one replica.
+- **Agent card cost.** With `discoveryUserId` set, a card request whose cache is cold calls
+  Fin's capabilities endpoint. A failed fetch is remembered for at most 30 s.
+- **Body size.** Requests over 1 MiB are rejected. On a deployed gateway, a large webhook
+  body was refused by the gateway with a plain-text `413` before the policy saw it.

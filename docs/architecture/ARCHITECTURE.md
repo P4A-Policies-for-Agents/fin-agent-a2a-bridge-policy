@@ -130,13 +130,20 @@ sanitizer the Agent Card applies (`[A-Za-z0-9_-]{1,64}`). Anything else is `Inva
   tombstone flag): `pod:{r}:ev:{conversation_id}` (event list, appended under local CAS
   retry), `pod:{r}:task:{task_id}` (immutable header, `StoreMode::Absent`),
   `pod:{r}:push:{task_id}` (push configs), `pod:{r}:user:{user_id}` (task index),
-  `pod:{r}:esc:{minted}` (user-escalate claim and alias).
+  `pod:{r}:esc:{minted}` (user-escalate claim and alias), `pod:{r}:seen:{event_id}`
+  (webhook dedupe marker), `pod:{r}:cnt:{name}` (per-replica counters, summed on read, for
+  the conversation cap) and `pod:{r}:card` (cached procedure list). The shared
+  `replica-registry` is the only key outside `pod:{r}:`; each request re-asserts its own
+  replica in it. Full list: [../state-and-storage.md](../state-and-storage.md#keys).
 - **Task = pure fold** of all replicas' events for the conversation, ordered by
-  `created_at_ms`, de-duplicated by event id. Reads fan out over the registry. A webhook
+  `created_at_ms` (same millisecond: other events, then Fin closes, then user messages,
+  then event id), de-duplicated by event id. Reads fan out over the registry. A webhook
   needs only `conversation_id` (which is the task id), which removes the
   webhook-before-mapping race.
-- Webhook dedupe (5-minute window, possible redelivery): `Absent` put on a per-event
-  `seen` key; push side effects only for events first seen on this replica.
+- Webhook dedupe (Fin may redeliver): `Absent` put on a per-event `seen` key, which lives
+  until the storage TTL (nothing is deleted) and is per replica, so a redelivery that lands
+  on another replica is first-seen there. Push side effects only for events first seen on
+  this replica.
 
 ## Webhook handler
 
@@ -296,15 +303,18 @@ Operators can opt in to a header with `attributes.headers['<name>']` (for exampl
 upstream policy must set or overwrite it; if clients can send it directly, a client-supplied
 value impersonates another Fin user and grants access to that user's tasks.
 Fin 401/403 map to an upstream-auth error, 404 to `TaskNotFound` (`-32001`), 429 to a
-rate-limit error with `Retry-After`, and 5xx/timeouts to an internal error whose
-`ErrorInfo.reason` names the cause.
+rate-limit error with `Retry-After`, and any other status, a timeout or an unparsable ack
+to an upstream error (`-32603`, HTTP 502, reason `UPSTREAM_ERROR`) whose detail names the
+cause ("Fin returned HTTP n", "Fin is unreachable", "Fin returned an invalid response").
 
 ## Module map (`fin-agent-a2a-bridge-flex/src`)
 
-`config` (Settings), `a2a/{types,version,route,error}` (v1.0 wire layer, pure),
-`fin/{model,client,webhook}` (Fin wire layer), `store/{registry,events,push}`
-(gossip-safe storage), `fold` (task = fold(header, events)), `handlers/{send,tasks,push,webhook,card}`,
-`sse`, `guard`, `ssrf`.
+`config` (Settings), `identity` (caller identity from `userIdExpr`), `civil` (calendar date
+arithmetic and RFC 3339 formatting), `a2a/{types,version,route,error}` (v1.0 wire layer, pure),
+`fin/{model,client,webhook,capabilities}` (Fin wire layer and procedure discovery),
+`store/{registry,events,push,escalate,counters,card,testutil}` (gossip-safe storage),
+`fold` (task = fold(header, events), stream diff), `handlers/{send,stream,tasks,push,webhook,card}`,
+`sse`, `guard` (conversation cap), `ssrf`, `tests` (pipeline tests).
 
 ## Non-goals
 

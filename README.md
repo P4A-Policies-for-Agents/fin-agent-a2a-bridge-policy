@@ -1,56 +1,50 @@
 # Fin Agent A2A Bridge Policy
 
-A MuleSoft Omni Gateway custom policy (PDK 1.11.0, Rust to WASM) that exposes
-Intercom's **Fin Agent API** as an **A2A v1.0** agent over the JSON-RPC and
-HTTP+JSON bindings.
+A MuleSoft Omni Gateway custom policy (PDK 1.11.0, Rust to WASM) that exposes Intercom's
+**Fin Agent API** as an **A2A v1.0** agent, over the JSON-RPC and HTTP+JSON bindings.
 
-> Status: scaffold. The configuration schema and the validated `Settings` view
-> exist; the A2A and Fin wire layers, storage, and handlers are added task by task.
-> See [docs/architecture/ARCHITECTURE.md](docs/architecture/ARCHITECTURE.md).
+A2A clients send messages, and the bridge starts or continues Fin conversations. Fin's
+answers arrive as signed webhooks, and the bridge folds them into A2A tasks. Clients read
+those tasks by blocking `SendMessage`, buffered streaming, `GetTask`/`ListTasks` or push
+notifications. Escalation to human support and Fin procedures are exposed as agent skills.
+
+## Documentation
+
+Start at [docs/README.md](docs/README.md). Quick links:
+
+- [Overview](docs/overview.md)
+- [Configuration](docs/configuration.md)
+- [Deployment](docs/deployment.md)
+- [Testing](docs/testing.md)
+- [Limitations](docs/limitations.md)
+- [Architecture](docs/architecture/ARCHITECTURE.md)
 
 ## Layout
 
-- `fin-agent-a2a-bridge-definition/`: `gcl.yaml` schema, `exchange.json`, icon.
-- `fin-agent-a2a-bridge-flex/`: the Rust implementation, tests and playground.
+- `fin-agent-a2a-bridge-definition/`: the `gcl.yaml` schema, `exchange.json` and the icon.
+- `fin-agent-a2a-bridge-flex/`: the Rust implementation, tests and the local playground.
 
 ## Build and test
 
-Requires Rust 1.97.0 (pinned in `rust-toolchain.toml`) and `cargo-anypoint` 1.11.0.
+Requires Rust 1.97.0 (pinned in `rust-toolchain.toml`), `cargo-anypoint` 1.11.0 and `jq`.
 
-```
+```sh
 cd fin-agent-a2a-bridge-flex
 make setup      # installs cargo-anypoint 1.11.0
 make test-unit  # unit tests, no Docker
-make build      # builds the WASM policy and generated definition/implementation
+make build      # builds the WASM policy and the generated definition and implementation
+make test       # unit plus integration tests (Docker)
+make run        # local playground on port 8185 (see docs/testing.md)
 ```
 
-`make build` builds the definition locally, regenerates `src/generated/config.rs`
-from `gcl.yaml`, and keeps all intermediate files under `target/` (nothing is written
-to `~/.exchange`). It requires `jq`.
+`make build` keeps every intermediate file under `target/`, and never writes to
+`~/.exchange`.
 
-Publishing and releasing go through the P4A platform only.
+## Publishing
+
+Publishing and releasing go through the P4A (Policies 4 Agents) platform only. See
+[docs/deployment.md](docs/deployment.md#publish).
 
 ## License
 
 Apache 2.0, see [LICENSE](LICENSE).
-
-## Local playground
-
-The playground runs the policy in a Flex Gateway container with a WireMock backend. Secrets
-stay out of git:
-
-- `playground/templates/api.yaml` is the tracked template with placeholders.
-- `make playground-config` renders the gitignored `playground/config/api.yaml` from the
-  template, reading `FIN_AGENT_ACCESS_TOKEN`, `FIN_WEBHOOK_SECRET` and `FIN_REGION` from
-  `.env.local` (one directory above the crate). Nothing is printed.
-- `make playground-registration` creates the disconnected Flex registration once, into the
-  gitignored `playground/config/registration.yaml`.
-- `make run` does both, then starts the stack on port 8185 (the Fin API listener).
-
-Expose port 8185 (for example with a tunnel) to receive Fin webhooks at `/fin/webhook`. Only
-do this with the gateway running and the webhook secret set.
-
-Target variables in `.env.local` (copy `.env.example`): `TUNNEL_BASE_URL` for local testing
-through a tunnel to port 8185, and `DEPLOYED_BASE_URL` for a deployed gateway. Test tooling
-reads them to pick where to send requests and which callback URL to register. The policy
-does not read them.
