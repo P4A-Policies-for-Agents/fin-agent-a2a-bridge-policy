@@ -60,7 +60,7 @@ does not complete it; it keeps the `escalatedState` state. Only a user message l
 canceled. Other Fin statuses after the escalation (`thinking`, `replying`, a reply, ...) show
 their normal state in between but do not lift the hold; on API 2.16+ every Fin reply carries
 `replying`, so Fin's closing words arrive before the close. At the same millisecond a close
-sorts after the escalation. A close stamped earlier than the escalation (clock skew between
+sorts after every non-close event, and a user message after the close. A close stamped earlier than the escalation (clock skew between
 Fin and the gateway) reads as a close before any escalation and completes the task. With
 `failed` the task is already terminal. `stateless-ask` tasks still turn `INPUT_REQUIRED` into
 `COMPLETED`.

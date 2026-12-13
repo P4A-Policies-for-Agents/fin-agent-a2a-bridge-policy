@@ -45,7 +45,9 @@ fn is_close(status: FinStatus) -> bool {
 
 /// True while the task is held escalated: an `escalated` status (a Replied event can carry
 /// it) is in the log and no user message has arrived since. Derived from the same pass as
-/// [`task`], so the two cannot drift. A repeat `escalate` is a no-op while this is true.
+/// [`task`], so the two cannot drift. A repeat `escalate` is a no-op while this is true. It folds with `input-required` as the
+/// escalated state and is only reachable for non-terminal conversation tasks (the `escalate`
+/// gate rejects terminal ones first), where that choice cannot change the answer.
 pub fn is_escalated(events: &[FinEvent]) -> bool {
     fold_events("", 0, events, EscalatedState::InputRequired).1
 }
@@ -72,10 +74,13 @@ pub fn task(header: &TaskHeader, events: &[FinEvent], escalated: EscalatedState)
 /// override) and whether the task is held escalated.
 fn fold_events(task_id: &str, created_at_ms: u64, events: &[FinEvent], escalated: EscalatedState) -> (Task, bool) {
     let mut sorted: Vec<&FinEvent> = events.iter().collect();
-    // At the same millisecond a close sorts after other events, so an escalation and Fin's
-    // close in one tick always read escalate-then-close, whatever the ids hash to.
+    // At the same millisecond: other events, then closes, then user messages. An escalation
+    // and Fin's close in one tick read escalate-then-close whatever the ids hash to, and a
+    // user message in the same tick as a close reopens the held task (the close cannot
+    // complete it first).
     let rank = |e: &FinEvent| match &e.kind {
         EventKind::StatusUpdated { status, .. } | EventKind::Replied { status: Some(status), .. } => is_close(*status) as u8,
+        EventKind::UserMessage { .. } => 2,
         _ => 0,
     };
     sorted.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms).then_with(|| rank(a).cmp(&rank(b))).then_with(|| a.id.cmp(&b.id)));
@@ -417,7 +422,28 @@ mod tests {
 
     #[test]
     fn same_timestamp_ties_break_by_id() {
-        let evs = vec![status("b", 2_000, FinStatus::Complete), status("a", 2_000, FinStatus::Thinking)];
+        // Two non-close events: the lower id applies first, so the higher id's state wins.
+        let evs = vec![status("b", 2_000, FinStatus::Thinking), status("a", 2_000, FinStatus::AwaitingUserReply)];
+        assert_eq!(task(&header(), &evs, ESC).status.state, TaskState::Working);
+        let evs = vec![status("a", 2_000, FinStatus::Thinking), status("b", 2_000, FinStatus::AwaitingUserReply)];
+        assert_eq!(task(&header(), &evs, ESC).status.state, TaskState::InputRequired);
+    }
+
+    #[test]
+    fn same_ms_close_sorts_after_non_close_but_before_a_user_message() {
+        // Any id order: escalated, close, user at one ms reopens (WORKING), hold lifted.
+        for (e, c, u) in [("a", "b", "c"), ("c", "b", "a"), ("b", "c", "a")] {
+            let evs = vec![
+                status(c, 2_000, FinStatus::Resolved),
+                user(u, 2_000, "more"),
+                status(e, 2_000, FinStatus::Escalated),
+            ];
+            let t = task(&header(), &evs, ESC);
+            assert_eq!(t.status.state, TaskState::Working, "{e}{c}{u}");
+            assert!(!is_escalated(&evs));
+        }
+        // A close with a non-close event at the same ms: the non-close applies first.
+        let evs = vec![status("a", 2_000, FinStatus::Complete), status("b", 2_000, FinStatus::Thinking)];
         assert_eq!(task(&header(), &evs, ESC).status.state, TaskState::Completed);
     }
 
