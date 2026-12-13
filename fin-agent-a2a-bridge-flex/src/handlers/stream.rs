@@ -9,6 +9,7 @@
 use pdk::data_storage::DataStorage;
 
 use super::send::{is_settled, submit, wait_settled};
+use super::tasks::task_id;
 use super::{load_owned, Reply};
 use crate::a2a::error::A2aError;
 use crate::a2a::route::Call;
@@ -34,11 +35,7 @@ pub async fn send<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Reply,
 /// SubscribeToTask: the task's snapshot, then what changed until it settles or the window
 /// ends. A task that is already terminal cannot be subscribed to.
 pub async fn subscribe<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Reply, A2aError> {
-    let id = call
-        .task_id
-        .as_deref()
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| A2aError::InvalidParams("id is required".into()))?;
+    let id = task_id(&call)?;
     let header = load_owned(ctx, id).await?;
     let events = ctx.store.load_events(id).await;
     let start = fold::task(&header, &events, ctx.settings.escalated_state);

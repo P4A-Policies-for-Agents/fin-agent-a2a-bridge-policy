@@ -761,6 +761,22 @@ mod pipeline {
     }
 
     #[test]
+    fn streaming_send_waits_for_the_window_not_max_block() {
+        // Opened without Fin (returnImmediately), then streamed on a retry of the same
+        // messageId, which reuses the task and runs the wait. The wait must be the 10 s
+        // window: not 0, not maxBlockMs (60 s).
+        let (mut t, calls) = tester(json!({"maxBlockMs": 60000}));
+        let id = start_task(&mut t, "m1");
+        let (r, ticks) = drive(&mut t, stream_req("m1"));
+        assert!((15..40).contains(&ticks), "expected about 10 s of waiting at 500 ms per tick, ticked {ticks}");
+        let res = results(&frames(&r));
+        assert_eq!(kinds(&res), ["task", "statusUpdate"]);
+        assert_eq!(res[0]["task"]["id"], id.as_str());
+        assert_eq!(res[1]["statusUpdate"]["status"]["state"], "TASK_STATE_WORKING");
+        assert_eq!(calls.borrow().len(), 1, "the retry makes no second Fin call");
+    }
+
+    #[test]
     fn return_immediately_returns_snapshot_only() {
         let (mut t, calls) = tester(json!({"maxBlockMs": 60000}));
         let (r, ticks) = drive(&mut t, rpc("SendStreamingMessage", send_params("m1", None, true)));

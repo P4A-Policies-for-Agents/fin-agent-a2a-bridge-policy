@@ -17,7 +17,7 @@ use crate::{fold, Ctx};
 const DEFAULT_PAGE_SIZE: u64 = 50;
 const MAX_PAGE_SIZE: u64 = 100;
 
-fn task_id(call: &Call) -> Result<&str, A2aError> {
+pub(super) fn task_id(call: &Call) -> Result<&str, A2aError> {
     call.task_id
         .as_deref()
         .filter(|t| !t.is_empty())
