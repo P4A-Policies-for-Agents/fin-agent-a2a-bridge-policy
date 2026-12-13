@@ -1,0 +1,76 @@
+// Copyright 2026 Salesforce, Inc. All rights reserved.
+//! Task 6 spikes (S1, S2, S4). Kept as clearly named experiments; they need the spike
+//! entrypoint in `src/lib.rs`, which is NOT part of the committed tree, so they are `#[ignore]`d.
+mod common;
+use common::*;
+
+use httpmock::MockServer;
+use pdk_test::port::Port;
+use pdk_test::services::flex::{ApiConfig, Flex, FlexConfig, PolicyConfig};
+use pdk_test::services::httpmock::{HttpMock, HttpMockConfig};
+use pdk_test::{pdk_test, TestComposite};
+
+const FLEX_PORT: Port = 8081;
+
+async fn setup() -> anyhow::Result<(TestComposite, String, MockServer)> {
+    let mock_cfg = HttpMockConfig::builder().port(80).version("latest").hostname("backend").build();
+    let policy = PolicyConfig::builder()
+        .name(POLICY_NAME)
+        .configuration(serde_json::json!({"accessToken":"test-token","webhookSecret":"test-secret"}))
+        .build();
+    let api = ApiConfig::builder().name("spike").upstream(&mock_cfg).path("/").port(FLEX_PORT).policies([policy]).build();
+    let flex_cfg = FlexConfig::builder()
+        .hostname("local-flex")
+        .config_mounts([(POLICY_DIR, "policy"), (COMMON_CONFIG_DIR, "common")])
+        .with_api(api)
+        .build();
+    let composite = TestComposite::builder().with_service(flex_cfg).with_service(mock_cfg).build().await?;
+    let flex: Flex = composite.service()?;
+    let url = flex.external_url(FLEX_PORT).unwrap();
+    let hm: HttpMock = composite.service()?;
+    let ms = MockServer::connect_async(hm.socket()).await;
+    Ok((composite, url, ms))
+}
+
+#[pdk_test]
+async fn spike_s1_outbound_call_from_request_filter() -> anyhow::Result<()> {
+    let (_c, url, ms) = setup().await?;
+    let m = ms.mock_async(|when, then| {
+        when.method(httpmock::Method::GET).path("/s1-upstream").header("x-spike", "s1");
+        then.status(202).body("pong");
+    }).await;
+    let resp = reqwest::get(format!("{url}/spike/s1")).await?;
+    let body = resp.text().await?;
+    println!("S1 RESULT: {body}");
+    m.assert();
+    assert_eq!(body, "S1 ok status=202 body=pong");
+    Ok(())
+}
+
+#[pdk_test]
+async fn spike_s2_storage_roundtrip_single_replica() -> anyhow::Result<()> {
+    let (_c, url, _ms) = setup().await?;
+    for i in 0..3 {
+        let body = reqwest::get(format!("{url}/spike/s2")).await?.text().await?;
+        println!("S2 RESULT {i}: {body}");
+    }
+    Ok(())
+}
+
+#[pdk_test]
+async fn spike_s4_sse_local_reply_intact() -> anyhow::Result<()> {
+    let (_c, url, _ms) = setup().await?;
+    let resp = reqwest::get(format!("{url}/spike/s4")).await?;
+    println!("S4 STATUS: {}", resp.status());
+    let ct = resp.headers().get("content-type").map(|v| v.to_str().unwrap().to_string());
+    let cc = resp.headers().get("cache-control").map(|v| v.to_str().unwrap().to_string());
+    let te = resp.headers().get("transfer-encoding").map(|v| v.to_str().unwrap().to_string());
+    let cl = resp.headers().get("content-length").map(|v| v.to_str().unwrap().to_string());
+    println!("S4 HEADERS: ct={ct:?} cc={cc:?} te={te:?} cl={cl:?}");
+    let bytes = resp.bytes().await?;
+    let expected = "event: a\ndata: {\"n\":1}\n\ndata: {\"n\":2,\"t\":\"h\\u00e9llo\"}\n\n: heartbeat\n\ndata: [DONE]\n\n";
+    println!("S4 BODY: {:?}", String::from_utf8_lossy(&bytes));
+    assert_eq!(ct.as_deref(), Some("text/event-stream"));
+    assert_eq!(bytes.as_ref(), expected.as_bytes());
+    Ok(())
+}

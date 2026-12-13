@@ -1,0 +1,39 @@
+# Copyright 2026 Salesforce, Inc. All rights reserved.
+[package]
+name = "fin_agent_a2a_bridge_policy"
+version = "0.1.0"
+rust-version = "1.97.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[package.metadata.anypoint]
+group_id = "00000000-0000-0000-0000-000000000000"
+definition_asset_id = { name = "fin-agent-a2a-bridge-policy", version = "0.1.0" }
+implementation_asset_id = "fin-agent-a2a-bridge-policy-flex"
+
+[dependencies]
+pdk = { version = "1.11.0", features = ["experimental", "enable_stop_iteration"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc", "raw_value"] }
+anyhow = "1.0"
+hmac = "0.12"
+sha2 = "0.10"
+subtle = "2.5"
+
+[dev-dependencies]
+pdk-unit = { version = "1.11.0", features = ["experimental", "enable_stop_iteration", "experimental_local_mode"] }
+pdk-test = { version = "1.11.0" }
+# Integration tests (tests/): remote httpmock client, HTTP client, async runtime, and a
+# throwaway TLS certificate generated per run for the in-container Fin TLS terminator.
+httpmock = "0.6"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+
+[profile.release]
+lto = true
+opt-level = 'z'
+strip = "debuginfo"
+panic = "abort"

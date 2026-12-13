@@ -1,0 +1,6 @@
+// Copyright 2026 Salesforce, Inc. All rights reserved.
+#![allow(dead_code)]
+
+pub const POLICY_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/wasm32-wasip1/release");
+pub const COMMON_CONFIG_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/config");
+pub const POLICY_NAME: &str = "fin-agent-a2a-bridge-policy-flex-v0-1";

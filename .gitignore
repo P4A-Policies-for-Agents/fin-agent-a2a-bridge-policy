@@ -8,3 +8,12 @@ target/
 # Local workflow artifacts (planning docs carry local paths; SDD scratch)
 .superpowers/
 docs/superpowers/
+
+# Build output and local playground state
+*.wasm
+policies_config/
+fin-agent-a2a-bridge-flex/playground/config/custom-policies/
+fin-agent-a2a-bridge-definition/target/
+fin-agent-a2a-bridge-flex/playground/config/api.yaml
+fin-agent-a2a-bridge-flex/playground/config/registration.yaml
+fin-agent-a2a-bridge-flex/tests/config/registration.yaml
