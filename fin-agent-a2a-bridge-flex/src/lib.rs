@@ -14,8 +14,6 @@ mod generated;
 mod guard;
 mod handlers;
 mod identity;
-// TODO(Task 9): remove once the streaming handlers use the SSE helpers.
-#[allow(dead_code)]
 mod sse;
 mod ssrf;
 mod store;
@@ -365,8 +363,8 @@ async fn run<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Reply, A2aE
         Op::ListPush => handlers::push::list(ctx, call).await,
         Op::DeletePush => handlers::push::delete(ctx, call).await,
         Op::GetExtendedAgentCard => Ok(handlers::ok(&call, handlers::card::extended(ctx, ctx.user).await?)),
-        // TODO(Task 9): streaming.
-        Op::SendStreamingMessage | Op::SubscribeToTask => Err(A2aError::UnsupportedOperation("operation is not available".into())),
+        Op::SendStreamingMessage => handlers::stream::send(ctx, call).await,
+        Op::SubscribeToTask => handlers::stream::subscribe(ctx, call).await,
     }
 }
 

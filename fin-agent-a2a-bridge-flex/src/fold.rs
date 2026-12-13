@@ -141,7 +141,6 @@ pub fn task(header: &TaskHeader, events: &[FinEvent], escalated: EscalatedState)
     }
 }
 
-#[allow(dead_code)] // TODO(Task 9): remove once streaming uses it.
 fn artifact_update(after: &Task, artifact: &Artifact) -> StreamResponse {
     StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
         task_id: after.id.clone(),
@@ -166,7 +165,6 @@ pub fn status_update(after: &Task) -> StreamResponse {
 /// `before == None`: the initial `Task` (artifacts emptied), one artifact update per artifact,
 /// then a status update. Otherwise: updates for artifacts new in `after`, then one status update
 /// when the state changed or an artifact was emitted. Empty when nothing changed.
-#[allow(dead_code)] // TODO(Task 9): remove once streaming uses it.
 pub fn stream_events(before: Option<&Task>, after: &Task) -> Vec<StreamResponse> {
     let Some(before) = before else {
         let mut initial = after.clone();

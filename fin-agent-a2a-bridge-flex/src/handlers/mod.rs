@@ -7,6 +7,7 @@
 pub mod card; // Task 11
 pub mod push; // Task 10
 pub mod send;
+pub mod stream; // Task 9
 pub mod tasks;
 pub mod webhook; // Task 8
 
@@ -26,8 +27,6 @@ pub enum Reply {
     /// A complete JSON response, already shaped for the request's binding.
     Json(Rendered),
     /// A buffered `text/event-stream` body.
-    // TODO(Task 9): remove once the streaming handlers produce SSE replies.
-    #[allow(dead_code)]
     Sse(String),
 }
 

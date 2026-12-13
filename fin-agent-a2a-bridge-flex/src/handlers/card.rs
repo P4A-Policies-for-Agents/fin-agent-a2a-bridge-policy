@@ -21,8 +21,8 @@ use crate::store::card::CardEntry;
 use crate::Ctx;
 
 /// Whether the streaming methods (`SendStreamingMessage`, `SubscribeToTask`) are served.
-/// The single switch the card follows; the streaming task flips it.
-pub const STREAMING_IMPLEMENTED: bool = false;
+/// The single switch the card follows.
+pub const STREAMING_IMPLEMENTED: bool = true;
 
 /// How long a failed capabilities fetch is remembered (capped by `cardTtlMs`).
 pub const FAILURE_CACHE_MS: u64 = 30_000;
@@ -114,7 +114,7 @@ fn valid_host(h: &str) -> bool {
 
 fn streaming_note() -> &'static str {
     if STREAMING_IMPLEMENTED {
-        "Streaming (SendStreamingMessage, SubscribeToTask) is supported."
+        "Streaming is buffered: SendStreamingMessage and SubscribeToTask return the events collected within a 10-second window. Use SubscribeToTask to follow a running task."
     } else {
         "Streaming is not supported: use SendMessage and poll with GetTask."
     }

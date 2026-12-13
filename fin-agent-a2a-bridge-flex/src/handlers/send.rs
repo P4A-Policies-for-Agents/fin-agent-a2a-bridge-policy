@@ -1,5 +1,5 @@
 // Copyright 2026 Salesforce, Inc. All rights reserved.
-//! SendMessage (non-streaming). SendStreamingMessage is Task 9.
+//! SendMessage. `submit` is shared with SendStreamingMessage (`stream.rs`).
 //!
 //! The skill is chosen by `message.metadata.skillId`: `ask` (the default), `escalate`, or
 //! `run_procedure_<id>`; anything else is `InvalidParams`.
@@ -66,12 +66,12 @@ fn parse_skill(metadata: Option<&Value>) -> Result<Skill, A2aError> {
     }
 }
 
-struct Input {
+pub(super) struct Input {
     skill: Skill,
     message_id: String,
     task_id: Option<String>,
     text: String,
-    return_immediately: bool,
+    pub(super) return_immediately: bool,
 }
 
 fn parse_input(params: &Value) -> Result<Input, A2aError> {
@@ -123,7 +123,7 @@ fn mint_conversation_id(user: &str, message_id: &str) -> String {
     to_hex(&h.finalize())
 }
 
-fn is_settled(state: TaskState) -> bool {
+pub(super) fn is_settled(state: TaskState) -> bool {
     matches!(
         state,
         TaskState::InputRequired | TaskState::Completed | TaskState::Failed | TaskState::Canceled
@@ -131,12 +131,19 @@ fn is_settled(state: TaskState) -> bool {
 }
 
 /// Current task, after waiting for it to settle unless `return_immediately`.
+async fn settle<S: DataStorage>(ctx: &Ctx<'_, S>, header: &TaskHeader, return_immediately: bool) -> Task {
+    let budget = if return_immediately { 0 } else { ctx.settings.max_block_ms };
+    wait_settled(ctx, header, budget).await
+}
+
+/// Current task, after waiting up to `budget_ms` for it to settle (INPUT_REQUIRED or a
+/// terminal state). A zero budget returns the task as it stands.
 ///
-/// `max_block_ms` bounds the elapsed time measured on the timer's clock from a start instant
+/// `budget_ms` bounds the elapsed time measured on the timer's clock from a start instant
 /// taken before the first sleep, not the sum of requested steps. An iteration cap keeps the
 /// loop bounded even if the clock stalls or goes backwards.
-async fn settle<S: DataStorage>(ctx: &Ctx<'_, S>, header: &TaskHeader, return_immediately: bool) -> Task {
-    let budget = ctx.settings.max_block_ms;
+pub(super) async fn wait_settled<S: DataStorage>(ctx: &Ctx<'_, S>, header: &TaskHeader, budget_ms: u64) -> Task {
+    let budget = budget_ms;
     let poll = ctx.settings.poll_interval_ms.max(1);
     let max_sleeps = budget.div_ceil(poll).saturating_add(1);
     let start = ctx.timer.now();
@@ -149,7 +156,7 @@ async fn settle<S: DataStorage>(ctx: &Ctx<'_, S>, header: &TaskHeader, return_im
             .now()
             .duration_since(start)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        if return_immediately || is_settled(task.status.state) || elapsed >= budget || sleeps >= max_sleeps {
+        if budget == 0 || is_settled(task.status.state) || elapsed >= budget || sleeps >= max_sleeps {
             return task;
         }
         let step = poll_step(poll, elapsed, budget);
@@ -385,8 +392,9 @@ async fn escalate<S: DataStorage>(ctx: &Ctx<'_, S>, input: &Input) -> Result<Tas
     Ok(header)
 }
 
-/// SendMessage: returns `{"task": Task}` (the `SendMessageResponse` oneof).
-pub async fn handle<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Reply, A2aError> {
+/// Parses the message and runs the requested skill; shared by SendMessage and
+/// SendStreamingMessage. Returns the parsed input and the task the skill acted on.
+pub(super) async fn submit<S: DataStorage>(ctx: &Ctx<'_, S>, call: &Call) -> Result<(Input, TaskHeader), A2aError> {
     let input = parse_input(&call.params)?;
     let header = match (&input.skill, &input.task_id) {
         (Skill::Ask, Some(task_id)) => follow_up(ctx, task_id, &input).await?,
@@ -394,6 +402,12 @@ pub async fn handle<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Repl
         (Skill::Procedure(id), _) => run_procedure(ctx, &input, id).await?,
         (Skill::Escalate, _) => escalate(ctx, &input).await?,
     };
+    Ok((input, header))
+}
+
+/// SendMessage: returns `{"task": Task}` (the `SendMessageResponse` oneof).
+pub async fn handle<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Reply, A2aError> {
+    let (input, header) = submit(ctx, &call).await?;
     let task = settle(ctx, &header, input.return_immediately).await;
     Ok(ok(&call, json!({ "task": task })))
 }

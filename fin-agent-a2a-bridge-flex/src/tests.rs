@@ -603,11 +603,188 @@ mod pipeline {
         assert!(calls.borrow().is_empty());
     }
 
+    /// The JSON payload of every `data:` frame in an SSE body.
+    fn frames(r: &UnitHttpResponse) -> Vec<Value> {
+        assert_eq!(r.status_code(), 200);
+        assert_eq!(r.header("content-type"), Some("text/event-stream"));
+        assert_eq!(r.header("cache-control"), Some("no-cache"));
+        let text = String::from_utf8_lossy(r.body()).to_string();
+        assert!(text.is_empty() || text.ends_with("\n\n"), "frames end with a blank line: {text:?}");
+        text.split("\n\n")
+            .filter(|f| !f.is_empty())
+            .map(|f| {
+                let data = f.strip_prefix("data: ").unwrap_or_else(|| panic!("not a data frame: {f}"));
+                serde_json::from_str(data).unwrap_or_else(|_| panic!("frame is not JSON: {data}"))
+            })
+            .collect()
+    }
+
+    /// Frame payloads with the JSON-RPC envelope removed.
+    fn results(frames: &[Value]) -> Vec<Value> {
+        frames.iter().map(|f| f.get("result").cloned().unwrap_or_else(|| f.clone())).collect()
+    }
+
+    fn kinds(results: &[Value]) -> Vec<String> {
+        results
+            .iter()
+            .map(|r| r.as_object().and_then(|o| o.keys().next().cloned()).unwrap_or_default())
+            .collect()
+    }
+
+    fn complete_reply() -> EventKind {
+        EventKind::Replied {
+            body: "It ships tomorrow.".into(),
+            format: "markdown".into(),
+            sources: vec![],
+            status: Some(FinStatus::Complete),
+        }
+    }
+
+    fn stream_req(message_id: &str) -> UnitHttpRequest {
+        rpc("SendStreamingMessage", send_params(message_id, None, false))
+    }
+
+    /// A completed task for alice, ready to stream.
+    fn completed_task(t: &mut UnitTest) -> String {
+        let id = start_task(t, "m1");
+        inject(t, &id, 4_000_000_000_000, complete_reply());
+        id
+    }
+
+    // Streaming tests reuse a task opened with `returnImmediately` (retry of the same
+    // messageId, no Fin call) for the same pdk-unit reason as `open_then_retry`.
     #[test]
-    fn unimplemented_operations_are_unsupported() {
+    fn streaming_returns_task_artifact_status_sequence_in_one_body() {
         let (mut t, _) = tester(json!({}));
-        let r = t.request(rpc("SendStreamingMessage", send_params("m1", None, true)));
+        completed_task(&mut t);
+        let r = t.request(stream_req("m1"));
+        let res = results(&frames(&r));
+        assert_eq!(kinds(&res), ["task", "artifactUpdate", "statusUpdate"]);
+        assert!(res[0]["task"]["artifacts"].as_array().map_or(true, Vec::is_empty), "initial Task carries no artifacts");
+        assert_eq!(res[1]["artifactUpdate"]["artifact"]["parts"][0]["text"], "It ships tomorrow.");
+        assert_eq!(res[2]["statusUpdate"]["status"]["state"], "TASK_STATE_COMPLETED");
+    }
+
+    #[test]
+    fn jsonrpc_frames_carry_id() {
+        let (mut t, _) = tester(json!({}));
+        completed_task(&mut t);
+        let fr = frames(&t.request(stream_req("m1")));
+        assert_eq!(fr.len(), 3);
+        for f in &fr {
+            assert_eq!(f["jsonrpc"], "2.0");
+            assert_eq!(f["id"], 1);
+            assert!(f["result"].is_object());
+        }
+    }
+
+    #[test]
+    fn http_json_frames_have_no_envelope() {
+        let (mut t, _) = tester(json!({}));
+        completed_task(&mut t);
+        let r = t.request(rest("POST", "/message:stream", "alice", Some(send_params("m1", None, false))));
+        let fr = frames(&r);
+        assert_eq!(kinds(&fr), ["task", "artifactUpdate", "statusUpdate"]);
+        for f in &fr {
+            assert!(f.get("jsonrpc").is_none() && f.get("result").is_none() && f.get("id").is_none(), "{f}");
+        }
+    }
+
+    #[test]
+    fn subscribe_on_terminal_task_is_unsupported_operation() {
+        let (mut t, _) = tester(json!({}));
+        let id = completed_task(&mut t);
+        let r = t.request(rpc("SubscribeToTask", json!({"id": id})));
         assert_eq!(rpc_error_code(&r), -32004);
+        let r = t.request(rest("POST", &format!("/tasks/{id}:subscribe"), "alice", None));
+        assert_eq!(r.status_code(), 400);
+    }
+
+    #[test]
+    fn subscribe_waits_until_settled_or_budget() {
+        let (mut t, _) = tester(json!({"maxBlockMs": 60000}));
+        let id = start_task(&mut t, "m1");
+        let mut pending = t.request_partial(rpc("SubscribeToTask", json!({"id": id})));
+        for _ in 0..3 {
+            assert!(pending.poll().is_pending(), "must wait while the task is working");
+            t.tick();
+        }
+        inject(&mut t, &id, 4_000_000_000_000, complete_reply());
+        let mut ticks = 0;
+        let r = loop {
+            if let Poll::Ready(r) = pending.poll() {
+                break r;
+            }
+            assert!(ticks < 10, "must finish soon after the event");
+            t.tick();
+            ticks += 1;
+        };
+        let res = results(&frames(&r));
+        // Snapshot (WORKING), then the delta: the new artifact and the state change.
+        assert_eq!(kinds(&res), ["task", "statusUpdate", "artifactUpdate", "statusUpdate"]);
+        assert_eq!(res[0]["task"]["status"]["state"], "TASK_STATE_WORKING");
+        assert_eq!(res[3]["statusUpdate"]["status"]["state"], "TASK_STATE_COMPLETED");
+
+        // An INPUT_REQUIRED task is already settled: just the snapshot, no wait.
+        let (mut t, _) = tester(json!({"maxBlockMs": 60000}));
+        let id = start_task(&mut t, "m2");
+        inject(&mut t, &id, 4_000_000_000_000, status_event(FinStatus::AwaitingUserReply));
+        let (r, ticks) = drive(&mut t, rpc("SubscribeToTask", json!({"id": id})));
+        assert!(ticks <= 1, "settled task must not wait, ticked {ticks}");
+        let res = results(&frames(&r));
+        assert_eq!(kinds(&res), ["task", "statusUpdate"]);
+        assert_eq!(res[0]["task"]["status"]["state"], "TASK_STATE_INPUT_REQUIRED");
+    }
+
+    #[test]
+    fn subscribe_is_owner_scoped() {
+        let (mut t, _) = tester(json!({}));
+        let id = start_task(&mut t, "m1");
+        let r = t.request(rpc_as(Some("bob"), "SubscribeToTask", json!({"id": id})));
+        assert_eq!(rpc_error_code(&r), -32001);
+        let r = t.request(rpc("SubscribeToTask", json!({"id": "no-such-task"})));
+        assert_eq!(rpc_error_code(&r), -32001);
+        let r = t.request(rest("POST", &format!("/tasks/{id}:subscribe"), "bob", None));
+        assert_eq!(r.status_code(), 404);
+    }
+
+    #[test]
+    fn streaming_precondition_error_is_plain_error_response() {
+        let (mut t, calls) = tester(json!({}));
+        let r = t.request(rpc("SendStreamingMessage", json!({"message": {"messageId": "m1", "role": "ROLE_AGENT", "parts": [{"text": "x"}]}})));
+        assert_ne!(r.header("content-type"), Some("text/event-stream"));
+        assert_eq!(rpc_error_code(&r), -32602);
+        let r = t.request(rest("POST", "/message:stream", "alice", Some(json!({}))));
+        assert_eq!(r.status_code(), 400);
+        assert_ne!(r.header("content-type"), Some("text/event-stream"));
+        assert!(calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn return_immediately_returns_snapshot_only() {
+        let (mut t, calls) = tester(json!({"maxBlockMs": 60000}));
+        let (r, ticks) = drive(&mut t, rpc("SendStreamingMessage", send_params("m1", None, true)));
+        assert!(ticks <= 1, "returnImmediately must not wait, ticked {ticks}");
+        let res = results(&frames(&r));
+        assert_eq!(kinds(&res), ["task", "statusUpdate"]);
+        assert_eq!(res[1]["statusUpdate"]["status"]["state"], "TASK_STATE_WORKING");
+        assert_eq!(calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn window_is_capped_by_max_block() {
+        // maxBlockMs (1 s) is below the 10 s window, so the wait ends after about 1 s.
+        let (mut t, _) = tester(json!({"maxBlockMs": 1000}));
+        let id = start_task(&mut t, "m1");
+        let (r, ticks) = drive(&mut t, rpc("SubscribeToTask", json!({"id": id})));
+        assert!(ticks >= 2 && ticks < 8, "expected about 1 s of waiting, ticked {ticks}");
+        let res = results(&frames(&r));
+        assert_eq!(kinds(&res), ["task", "statusUpdate"]);
+        // With a large maxBlockMs the window itself caps the wait.
+        let (mut t, _) = tester(json!({"maxBlockMs": 60000}));
+        let id = start_task(&mut t, "m1");
+        let (_, ticks) = drive(&mut t, rpc("SubscribeToTask", json!({"id": id})));
+        assert!(ticks >= 15 && ticks < 40, "expected about 10 s of waiting, ticked {ticks}");
     }
 
     fn webhook_sig(body: &str) -> String {
@@ -1088,13 +1265,13 @@ mod pipeline {
     }
 
     #[test]
-    fn card_streaming_false_until_implemented() {
+    fn card_advertises_streaming_true() {
         let (mut t, _) = tester(json!({}));
         let card = get_card(&mut t);
         assert_eq!(card["capabilities"]["streaming"], crate::handlers::card::STREAMING_IMPLEMENTED);
-        assert_eq!(card["capabilities"]["streaming"], false, "Task 9 flips the constant and this assertion");
+        assert_eq!(card["capabilities"]["streaming"], true);
         let d = card["description"].as_str().unwrap_or_default();
-        assert!(d.contains("Streaming is not supported"), "{d}");
+        assert!(d.contains("Streaming is buffered") && d.contains("10-second window"), "{d}");
     }
 
     #[test]

@@ -31,7 +31,6 @@ pub enum EscalatedState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamingMode {
-    Relay,
     Buffered,
 }
 
@@ -152,10 +151,12 @@ impl Settings {
             Some("failed") => EscalatedState::Failed,
             Some(o) => return Err(format!("unknown escalatedState '{o}'")),
         };
-        // Unset resolves to Buffered until spike S5 passes (see ledger ruling); only then may it default to Relay.
+        // Buffered is the only mode: spike S5 failed for relay.
         let streaming_mode = match config.streaming_mode.as_deref() {
             None | Some("buffered") => StreamingMode::Buffered,
-            Some("relay") => StreamingMode::Relay,
+            Some("relay") => {
+                return Err("streamingMode 'relay' is not supported: spike S5 failed (docs/agent-notes/2026-12-13-s5-streaming.md)".into())
+            }
             Some(o) => return Err(format!("unknown streamingMode '{o}'")),
         };
 
@@ -303,6 +304,13 @@ mod tests {
         let s = Settings::from_config(&cfg("")).unwrap();
         let dbg = format!("{s:?}");
         assert!(!dbg.contains("AT-xyz-1") && !dbg.contains("WS-xyz-2"), "{dbg}");
+    }
+
+    #[test]
+    fn relay_mode_is_rejected() {
+        let err = Settings::from_config(&cfg(r#","streamingMode":"relay""#)).unwrap_err();
+        assert!(err.contains("s5-streaming"), "{err}");
+        assert!(Settings::from_config(&cfg(r#","streamingMode":"buffered""#)).is_ok());
     }
 
     #[test]
