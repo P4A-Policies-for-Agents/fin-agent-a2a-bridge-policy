@@ -53,6 +53,30 @@ build: build-asset-files ## Builds the policy implementation
 	$(call install_local,$(TARGET_DIR))
 	@echo $(POLICY_REF_NAME) > target/policy-ref-name.txt
 
+# Publishing builds against the definition fetched from Exchange by GAV (the P4A pipeline
+# publishes the definition as a -dev asset and patches definition_asset_id first), not against
+# the local copy that `build` stages. `fetch-asset-files` and `publish` need an Anypoint login.
+.PHONY: fetch-asset-files
+fetch-asset-files: ## Fetches the published definition from Exchange and generates src/generated/config.rs
+	@anypoint-cli-v4 pdk fetch-policy --gav=$(DEFINITION_GAV)
+	@cargo anypoint config-gen --output ./src/generated/config.rs
+	@rustfmt --edition 2021 src/generated/config.rs 2>/dev/null || true
+	@sh scripts/strip-generated-init.sh src/generated/config.rs
+
+.PHONY: build-published
+build-published: fetch-asset-files
+	@cargo build --target $(TARGET) --release
+	@cargo-anypoint build-policy --target=$(BUILD_POLICY_DIR) --wasm=$(TARGET_DIR)/$(CRATE_NAME).wasm --min-runtime-version=$(MIN_FLEX_VERSION)
+	@echo $(POLICY_REF_NAME) > target/policy-ref-name.txt
+
+.PHONY: publish
+publish: build-published ## Publish a development version of the policy
+	@anypoint-cli-v4 pdk policy-wasm publish --wasm=$(TARGET_DIR)/$(CRATE_NAME).wasm --target=$(BUILD_POLICY_DIR)/$(CRATE_NAME) --dev
+
+.PHONY: release
+release: build-published ## Publish a release version
+	@anypoint-cli-v4 pdk policy-wasm publish --wasm=$(TARGET_DIR)/$(CRATE_NAME).wasm --target=$(BUILD_POLICY_DIR)/$(CRATE_NAME)
+
 # Playground secrets stay out of git: api.yaml is rendered from playground/templates/api.yaml
 # using ../.env.local, and registration.yaml is created once with flexctl. Both are gitignored.
 PLAYGROUND_ENV          ?= ../.env.local
