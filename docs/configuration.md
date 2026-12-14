@@ -16,7 +16,7 @@ properties may quote the rejected value (for example an unknown region).
 | `accessToken` | string, **required**, sensitive | none | non-empty after trimming | Intercom access token. It is sent as `Authorization: Bearer <token>` on every Fin call and is never accepted from or returned to A2A callers. |
 | `region` | string (enum) | `us` | `us`, `eu`, `au` | Picks the Fin API host: `api.intercom.io`, `api.eu.intercom.io` or `api.au.intercom.io`. The host is registered as an outbound gateway service when the policy starts. |
 | `intercomVersion` | string | `"2.18"` | `<major>.<minor>`, at least `2.14` | Value of the `Intercom-Version` header on every Fin call. See [API versions](fin-integration.md#api-versions). |
-| `responseFormat` | string (enum) | unset | `html`, `markdown` | When set, it is sent to Fin as `response_format`. When unset the field is left out and Fin's default applies (HTML was observed). Fin can refuse an explicit value on some Intercom plans, so leave it unset unless your plan allows it. |
+| `responseFormat` | string (enum) | unset | `html`, `markdown` | When set, it is sent to Fin as `response_format`. When unset the field is left out and Fin's default applies (HTML was observed). Fin can refuse an explicit value on some Intercom plans, so leave it unset unless your plan allows it. The Agent Card's output modes follow this value (`text/html` when unset or `html`, `text/markdown` for `markdown`). |
 
 ### Webhook
 
@@ -57,7 +57,7 @@ one, one longer than 256 characters or one with control characters is rejected w
 
 | Property | Type | Default | Allowed values | Effect |
 |---|---|---|---|---|
-| `pushAllowedHosts` | array of string | empty | each `host` or `host:port`, passing the SSRF checks | The only hosts push notifications can go to. Each entry is registered as an outbound gateway service at start-up. **Empty disables push**: Create rejects every URL, and the card reports `pushNotifications: false`. Entries are trimmed and lowercased, blanks are skipped, and duplicates are removed (`host` and `host:443` are the same). An invalid entry fails configuration, and the error names only its index. |
+| `pushAllowedHosts` | array of string | empty | each `host` or `host:port`, passing the SSRF checks | The only hosts push notifications can go to. Each entry is registered as an outbound gateway service at start-up. **Empty disables push**: the four push config methods answer `PushNotificationNotSupported` (-32003), and the card reports `pushNotifications: false`. Entries are trimmed and lowercased, blanks are skipped, and duplicates are removed (`host` and `host:443` are the same). An invalid entry fails configuration, and the error names only its index. |
 | `streamingMode` | string (enum) | `buffered` | `buffered` | Only buffered streaming exists. The value `relay` is rejected with a message that points to the S5 spike note. See [decisions.md](decisions.md#adr-1-relay-streaming-dropped). |
 
 ### Interactions

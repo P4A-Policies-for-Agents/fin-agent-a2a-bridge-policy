@@ -85,7 +85,10 @@ Set `pushAllowedHosts` in the policy configuration (see
 [configuration.md](configuration.md#push-and-streaming)). Each entry is registered as an
 outbound gateway service when the policy starts. PDK 1.11 cannot register services while
 handling a request, so a host must be on the list in advance. With an empty list push is
-disabled: Create is rejected, and the card says `pushNotifications: false`. On a deployed
+disabled: all four push config methods (Create, Get, List, Delete) answer
+`PushNotificationNotSupported` (JSON-RPC -32003; HTTP+JSON 400 `UNIMPLEMENTED`, reason
+`PUSH_NOTIFICATION_NOT_SUPPORTED`), and the card says `pushNotifications: false`. While push
+is enabled, a URL whose host is not on the list is `InvalidParams`. On a deployed
 gateway, a configuration-only update that added or removed a host took about 40 to 47 s to
 take effect, even though the deployment reported "applied" after about 10 s.
 

@@ -1375,6 +1375,44 @@ mod pipeline {
     }
 
     #[test]
+    fn card_output_modes_follow_response_format() {
+        for (extra, mode) in [(json!({}), "text/html"), (json!({"responseFormat": "html"}), "text/html"), (json!({"responseFormat": "markdown"}), "text/markdown")] {
+            let (mut t, _) = tester(extra.clone());
+            let card = get_card(&mut t);
+            assert_eq!(card["defaultOutputModes"], json!([mode]), "{extra}");
+            for s in card["skills"].as_array().unwrap() {
+                assert_eq!(s["outputModes"], json!([mode]), "{extra} {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn push_methods_not_supported_when_push_disabled() {
+        let (mut t, _) = tester(json!({}));
+        let id = start_task(&mut t, "m1");
+        for (method, params) in [
+            ("CreateTaskPushNotificationConfig", json!({"taskId": id, "id": "c1", "url": "https://hooks.example.com/x"})),
+            ("GetTaskPushNotificationConfig", json!({"taskId": id, "id": "c1"})),
+            ("ListTaskPushNotificationConfigs", json!({"taskId": id})),
+            ("DeleteTaskPushNotificationConfig", json!({"taskId": id, "id": "c1"})),
+        ] {
+            let r = t.request(rpc(method, params));
+            assert_eq!(rpc_error_code(&r), -32003, "{method}: {}", body(&r));
+            assert_eq!(body(&r)["error"]["data"][0]["reason"], "PUSH_NOTIFICATION_NOT_SUPPORTED");
+        }
+        let r = t.request(rest("GET", &format!("/tasks/{id}/pushNotificationConfigs"), "alice", None));
+        assert_eq!(r.status_code(), 400);
+        let b = body(&r);
+        assert_eq!(b["error"]["status"], "UNIMPLEMENTED");
+        assert_eq!(b["error"]["details"][0]["reason"], "PUSH_NOTIFICATION_NOT_SUPPORTED");
+        // With push enabled, a URL off the allow-list is still InvalidParams.
+        let (mut t, _) = tester(json!({"pushAllowedHosts": ["hooks.example.com"]}));
+        let id = start_task(&mut t, "m1");
+        let r = t.request(rpc("CreateTaskPushNotificationConfig", json!({"taskId": id, "id": "c1", "url": "https://other.example.com/x"})));
+        assert_eq!(rpc_error_code(&r), -32602);
+    }
+
+    #[test]
     fn forged_host_header_not_stored_in_card_cache() {
         let payload = procedures_json(&[("p1", "Refund", "Refund an order")]);
         let (mut t, calls) = tester_with(json!({"discoveryUserId": "svc"}), capabilities_responder(payload));

@@ -5,7 +5,8 @@
 //! in the Flex `init` entrypoint (`FlexAbi::service_create`); there is no public API to
 //! register a host at request time. So every `pushAllowedHosts` entry is registered as a
 //! service in `init`, and Create refuses (InvalidParams) any URL whose host is not on that
-//! list. An empty list therefore disables push notifications.
+//! list. An empty list therefore disables push notifications: all four config methods then
+//! answer `PushNotificationNotSupported` (-32003).
 //!
 //! **Secrets are write-only.** `token` and `authentication.credentials` are stored for
 //! delivery but never returned: Get, List and the Create response omit them and keep only
@@ -262,8 +263,19 @@ pub async fn delete_config<S: DataStorage>(
     Ok(json!({}))
 }
 
+/// Push is enabled only when an allow-list of push hosts is configured (the same switch the
+/// card's `capabilities.pushNotifications` follows). When it is off, all four config methods
+/// answer `PushNotificationNotSupported` (-32003) before any lookup.
+fn ensure_enabled(settings: &Settings) -> Result<(), A2aError> {
+    if settings.push_allowed_hosts.is_empty() {
+        return Err(A2aError::PushNotificationNotSupported);
+    }
+    Ok(())
+}
+
 /// `CreateTaskPushNotificationConfig` / `POST /tasks/{id}/pushNotificationConfigs`.
 pub async fn create<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Reply, A2aError> {
+    ensure_enabled(ctx.settings)?;
     let result = create_config(
         ctx.store,
         ctx.user,
@@ -278,18 +290,21 @@ pub async fn create<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Repl
 
 /// `GetTaskPushNotificationConfig` / `GET /tasks/{id}/pushNotificationConfigs/{configId}`.
 pub async fn get<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Reply, A2aError> {
+    ensure_enabled(ctx.settings)?;
     let result = get_config(ctx.store, ctx.user, call.task_id.as_deref(), call.config_id.as_deref()).await?;
     Ok(ok(&call, result))
 }
 
 /// `ListTaskPushNotificationConfigs` / `GET /tasks/{id}/pushNotificationConfigs`.
 pub async fn list<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Reply, A2aError> {
+    ensure_enabled(ctx.settings)?;
     let result = list_configs(ctx.store, ctx.user, call.task_id.as_deref()).await?;
     Ok(ok(&call, result))
 }
 
 /// `DeleteTaskPushNotificationConfig` / `DELETE /tasks/{id}/pushNotificationConfigs/{configId}`.
 pub async fn delete<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Reply, A2aError> {
+    ensure_enabled(ctx.settings)?;
     let result =
         delete_config(ctx.store, ctx.user, call.task_id.as_deref(), call.config_id.as_deref(), now_ms(ctx)).await?;
     Ok(ok(&call, result))

@@ -238,10 +238,10 @@ header and no identity. Response headers: `cache-control: public, max-age=60` an
   ],
   "capabilities": {"streaming": true, "pushNotifications": false, "extendedAgentCard": true},
   "defaultInputModes": ["text/plain"],
-  "defaultOutputModes": ["text/plain"],
+  "defaultOutputModes": ["text/html"],
   "skills": [
-    {"id": "ask", "name": "Ask Fin", "description": "Ask Fin a support question; follow-up messages continue the conversation.", "tags": ["support", "fin"]},
-    {"id": "escalate", "name": "Escalate to a human", "description": "Hand the conversation over to a human support agent.", "tags": ["support", "escalation"]}
+    {"id": "ask", "name": "Ask Fin", "description": "Ask Fin a support question; follow-up messages continue the conversation.", "tags": ["support", "fin"], "outputModes": ["text/html"]},
+    {"id": "escalate", "name": "Escalate to a human", "description": "Hand the conversation over to a human support agent.", "tags": ["support", "escalation"], "outputModes": ["text/html"]}
   ]
 }
 ```
@@ -253,6 +253,10 @@ header and no identity. Response headers: `cache-control: public, max-age=60` an
   [deployment.md](deployment.md#companion-policies).
 - **`pushNotifications`** is true only when `pushAllowedHosts` is non-empty. The description
   changes to match.
+- **Output modes:** `defaultOutputModes` and every skill's `outputModes` follow
+  `responseFormat`, the format Fin answers in: omitted or `html` gives `["text/html"]`,
+  `markdown` gives `["text/markdown"]` (and `plain`, if Fin's format were ever set to it,
+  gives `["text/plain"]`). The example above uses the default.
 - **No `securitySchemes`** are declared. Authentication belongs to your gateway policies.
 - **Procedures:** when `discoveryUserId` is set, the card also lists one
   `run_procedure_<id>` skill per Fin procedure (at most 50), tagged `procedure` and `fin`.
