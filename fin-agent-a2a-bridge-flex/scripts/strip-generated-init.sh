@@ -23,13 +23,21 @@ if [ "$count" != "1" ]; then
     exit 1
 fi
 
-expected='#[pdk::hl::entrypoint_flex_light]
-fn init(abi: &dyn pdk::flex_abi::api::FlexAbi) -> Result<(), anyhow::Error> {
+# cargo-anypoint versions differ in the attribute they emit for the service-less init:
+# 1.8.x writes `entrypoint_flex`, 1.11+ writes `entrypoint_flex_light`. Both carry the same
+# body, so accept either attribute, but require that body exactly.
+expected_body='fn init(abi: &dyn pdk::flex_abi::api::FlexAbi) -> Result<(), anyhow::Error> {
     abi.setup()?;
     Ok(())
 }'
 actual=$(sed -n "/$marker/,\$p" "$file")
-if [ "$actual" != "$expected" ]; then
+attr=$(printf '%s\n' "$actual" | sed -n '1p')
+body=$(printf '%s\n' "$actual" | sed '1d')
+case "$attr" in
+    '#[pdk::hl::entrypoint_flex]' | '#[pdk::hl::entrypoint_flex_light]') ;;
+    *) attr_ok=no ;;
+esac
+if [ "${attr_ok:-yes}" = "no" ] || [ "$body" != "$expected_body" ]; then
     echo "strip-generated-init: unexpected generated init in $file; merge it into src/lib.rs init" >&2
     exit 1
 fi
