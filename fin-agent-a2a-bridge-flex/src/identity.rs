@@ -84,16 +84,25 @@ pub fn source(expr: &str) -> Result<Source, String> {
 /// The caller's user id, or `None` when the selected source yields nothing, or a blank, too
 /// long or control-character value. There is no fallback between sources: with the default
 /// (`authentication.principal`) a client-supplied header is never consulted.
-/// `header` looks up a request header by lower-case name; `principal` is the authentication
-/// principal set by an upstream policy.
+/// The source was parsed once at configuration time (`Settings::user_source`).
+/// `header` returns every instance of a request header by lower-case name; `principal` is
+/// the authentication principal set by an upstream policy. The header form needs exactly
+/// one instance: if the trusted front policy appended instead of overwriting, the client's
+/// own instance is still present, so a duplicate is treated as a missing identity.
 pub fn resolve_user(
     settings: &Settings,
-    header: impl Fn(&str) -> Option<String>,
+    header: impl Fn(&str) -> Vec<String>,
     principal: Option<String>,
 ) -> Option<String> {
-    let value = match source(&settings.user_id_expr).ok()? {
+    let value = match &settings.user_source {
         Source::Principal => principal?,
-        Source::Header(name) => header(&name)?,
+        Source::Header(name) => {
+            let mut values = header(name);
+            if values.len() != 1 {
+                return None;
+            }
+            values.pop()?
+        }
     };
     let value = value.trim();
     if value.is_empty() || value.len() > MAX_USER_ID_LEN || value.chars().any(char::is_control) {
@@ -128,8 +137,8 @@ mod tests {
         Settings::from_config(&config).expect("settings")
     }
 
-    fn spoofed(name: &str) -> Option<String> {
-        (name == "x-user-id").then(|| "mallory".to_string())
+    fn spoofed(name: &str) -> Vec<String> {
+        if name == "x-user-id" { vec!["mallory".to_string()] } else { Vec::new() }
     }
 
     #[test]
@@ -144,7 +153,7 @@ mod tests {
     #[test]
     fn default_source_is_authentication_principal() {
         let s = settings("");
-        assert_eq!(source(&s.user_id_expr).unwrap(), Source::Principal);
+        assert_eq!(s.user_source, Source::Principal);
         assert_eq!(resolve_user(&s, spoofed, Some("alice".into())).as_deref(), Some("alice"));
     }
 
@@ -158,7 +167,25 @@ mod tests {
         let s = settings("attributes.headers['x-user-id']");
         assert_eq!(resolve_user(&s, spoofed, None).as_deref(), Some("mallory"));
         // The principal is not a fallback for the header form either.
-        assert_eq!(resolve_user(&s, |_| None, Some("alice".into())), None);
+        assert_eq!(resolve_user(&s, |_| Vec::new(), Some("alice".into())), None);
+    }
+
+    #[test]
+    fn duplicate_header_instances_are_rejected() {
+        let s = settings("attributes.headers['x-user-id']");
+        let twice = |_: &str| vec!["mallory".to_string(), "alice".to_string()];
+        assert_eq!(resolve_user(&s, twice, None), None);
+        // Exactly one instance still resolves.
+        assert_eq!(resolve_user(&s, spoofed, None).as_deref(), Some("mallory"));
+    }
+
+    #[test]
+    fn source_is_parsed_once_into_settings() {
+        assert_eq!(settings("").user_source, Source::Principal);
+        assert_eq!(
+            settings("#[attributes.headers['X-User-Id']]").user_source,
+            Source::Header("x-user-id".into())
+        );
     }
 
     #[test]

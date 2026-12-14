@@ -632,8 +632,12 @@ mod pipeline {
         assert_eq!(b["totalSize"], 1);
         assert_eq!(b["tasks"][0]["id"], a1.as_str());
 
+        // pageSize is clamped to 1..=100, never rejected.
         let r = t.request(rpc("ListTasks", json!({"pageSize": 0})));
-        assert_eq!(rpc_error_code(&r), -32602);
+        assert_eq!(r.status_code(), 200);
+        assert_eq!(body(&r)["result"]["pageSize"], 1);
+        let r = t.request(rpc("ListTasks", json!({"pageSize": 100000})));
+        assert_eq!(body(&r)["result"]["pageSize"], 100);
     }
 
     #[test]

@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::{now_ms, ok, owned_header, Reply};
+use super::{now_ms, ok, owned_header, Reply, MAX_ID_LEN};
 use crate::a2a::error::A2aError;
 use crate::a2a::route::Call;
 use crate::a2a::types::Task;
@@ -42,7 +42,6 @@ pub const PUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// Header carrying the client's verification token on every push.
 pub const NOTIFICATION_TOKEN_HEADER: &str = "X-A2A-Notification-Token";
 
-const MAX_ID_LEN: usize = 128;
 const MAX_SECRET_LEN: usize = 4096;
 const LOG: &str = "[fin-agent-a2a-bridge]";
 
@@ -218,6 +217,9 @@ pub async fn get_config<S: DataStorage>(
 ) -> Result<Value, A2aError> {
     let task_id = required(task_id, "taskId is required")?;
     let config_id = required(config_id, "id is required")?;
+    if config_id.len() > MAX_ID_LEN {
+        return Err(invalid("id is too long"));
+    }
     owned_header(store, user, task_id).await?;
     records::get(store, task_id, config_id)
         .await
@@ -255,6 +257,9 @@ pub async fn delete_config<S: DataStorage>(
 ) -> Result<Value, A2aError> {
     let task_id = required(task_id, "taskId is required")?;
     let config_id = required(config_id, "id is required")?;
+    if config_id.len() > MAX_ID_LEN {
+        return Err(invalid("id is too long"));
+    }
     owned_header(store, user, task_id).await?;
     records::tombstone(store, task_id, config_id, now_ms).await.map_err(|e| {
         logger::warn!("{LOG} push config not deleted: {e}");
@@ -472,6 +477,22 @@ mod tests {
         assert!(block_on(delete_config(&store, "alice", Some("t1"), Some("c1"), 300)).is_ok());
         assert!(block_on(delete_config(&store, "alice", Some("t1"), Some("nope"), 300)).is_ok());
         assert_eq!(fake.deletes.get(), 0);
+    }
+
+    #[test]
+    fn overlong_config_id_rejected_on_get_and_delete() {
+        let fake = FakeStorage::default();
+        let store = store_with_task(&fake);
+        let long = "c".repeat(MAX_ID_LEN + 1);
+        let g = block_on(get_config(&store, "alice", Some("t1"), Some(&long)));
+        assert_eq!(invalid_msg(g), "id is too long");
+        let d = block_on(delete_config(&store, "alice", Some("t1"), Some(&long), 1));
+        assert_eq!(invalid_msg(d), "id is too long");
+        let t = "t".repeat(MAX_ID_LEN + 1);
+        assert!(matches!(
+            block_on(list_configs(&store, "alice", Some(&t))),
+            Err(A2aError::InvalidParams(_))
+        ));
     }
 
     #[test]

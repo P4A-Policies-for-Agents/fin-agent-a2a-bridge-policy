@@ -142,7 +142,6 @@ async fn configure(
     let config: Config = serde_json::from_slice(&bytes)
         .map_err(|e| anyhow!("Failed to parse policy configuration: {e}"))?;
     let settings = Settings::from_config(&config).map_err(|e| anyhow!("Invalid configuration: {e}"))?;
-    identity::source(&settings.user_id_expr).map_err(|e| anyhow!("Invalid configuration: {e}"))?;
     let fin = fin::client::fin_service(&settings).map_err(|e| anyhow!("Invalid configuration: {e}"))?;
     let push_targets = handlers::push::targets(&settings).map_err(|e| anyhow!("Invalid configuration: {e}"))?;
     let ttl = u32::try_from(settings.task_ttl_ms).unwrap_or(u32::MAX);
@@ -294,7 +293,13 @@ async fn dispatch<S: DataStorage>(rs: RequestState, client: HttpClient, auth: Au
     let version_header = h.header(&VERSION_HEADER.to_ascii_lowercase());
     let identity = identity::resolve_user(
         &env.settings,
-        |n| h.header(n),
+        |n| {
+            h.headers()
+                .into_iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(n))
+                .map(|(_, v)| v)
+                .collect()
+        },
         auth.authentication().and_then(|a| a.principal),
     );
 

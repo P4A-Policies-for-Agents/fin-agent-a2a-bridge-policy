@@ -48,6 +48,8 @@ pub struct Settings {
     pub mode: Mode,
     pub escalated_state: EscalatedState,
     pub user_id_expr: String,
+    /// `user_id_expr` parsed once at configuration time.
+    pub user_source: crate::identity::Source,
     pub discovery_user_id: Option<String>,
     pub task_ttl_ms: u64,
     pub max_block_ms: u64,
@@ -107,7 +109,7 @@ impl Settings {
         if access_token.is_empty() {
             return Err("accessToken must not be empty".to_string());
         }
-        let webhook_secret = config.webhook_secret.clone();
+        let webhook_secret = config.webhook_secret.trim().to_string();
         if webhook_secret.is_empty() {
             return Err("webhookSecret must not be empty".to_string());
         }
@@ -196,6 +198,12 @@ impl Settings {
         let mut seen = Vec::with_capacity(push_allowed_hosts.len());
         push_allowed_hosts.retain(|h| if seen.contains(h) { false } else { seen.push(h.clone()); true });
 
+        let user_id_expr = config
+            .user_id_expr
+            .clone()
+            .unwrap_or_else(|| DEFAULT_USER_ID_EXPR.to_string());
+        let user_source = crate::identity::source(&user_id_expr)?;
+
         Ok(Settings {
             access_token,
             region,
@@ -206,10 +214,8 @@ impl Settings {
             response_format,
             mode,
             escalated_state,
-            user_id_expr: config
-                .user_id_expr
-                .clone()
-                .unwrap_or_else(|| DEFAULT_USER_ID_EXPR.to_string()),
+            user_id_expr,
+            user_source,
             discovery_user_id: config
                 .discovery_user_id
                 .clone()
@@ -239,6 +245,21 @@ mod tests {
     fn cfg(extra: &str) -> Config {
         let json = format!(r#"{{"accessToken":"AT-xyz-1","webhookSecret":"WS-xyz-2"{extra}}}"#);
         serde_json::from_str(&json).expect("test config parses")
+    }
+
+    #[test]
+    fn secrets_are_trimmed() {
+        let json = r#"{"accessToken":" AT\n","webhookSecret":"  WS-xyz-2\n"}"#;
+        let s = Settings::from_config(&serde_json::from_str(json).expect("parses")).expect("valid");
+        assert_eq!(s.access_token, "AT");
+        assert_eq!(s.webhook_secret, "WS-xyz-2");
+        let blank = r#"{"accessToken":"AT","webhookSecret":" \n"}"#;
+        assert!(Settings::from_config(&serde_json::from_str(blank).expect("parses")).is_err());
+    }
+
+    #[test]
+    fn invalid_user_id_expr_fails_at_configure() {
+        assert!(Settings::from_config(&cfg(r#","userIdExpr":"payload.user""#)).is_err());
     }
 
     #[test]

@@ -2535,15 +2535,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "opentelemetry"
-version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c1f1a6ac9c875a4941e4c7c085b61e8f4daa326de03b4701768c3491a6ad9ee"
-dependencies = [
- "js-sys",
-]
-
-[[package]]
 name = "p256"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2618,12 +2609,10 @@ dependencies = [
  "pdk-ldap-lib",
  "pdk-lock-lib",
  "pdk-macros",
- "pdk-metrics-lib",
  "pdk-rate-limit-lib",
  "pdk-script",
  "pdk-spike-control-lib",
  "pdk-token-introspection-lib",
- "pdk-websockets-lib",
  "pdk-xml-validator-lib",
 ]
 
@@ -2655,7 +2644,6 @@ dependencies = [
  "log",
  "pdk-proxy-wasm-stub",
  "pdk-serde-fixint",
- "pdk-websockets-lib",
  "protobuf",
  "proxy-wasm",
  "serde",
@@ -2732,7 +2720,6 @@ dependencies = [
  "base64 0.22.1",
  "pdk-core",
  "pdk-serde-fixint",
- "rmp-serde",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -2835,21 +2822,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 1.0.109",
-]
-
-[[package]]
-name = "pdk-metrics-lib"
-version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd92e07e2ebaad3ff8e656cbeba0fb53f293a64d72a083e50f88fd239c90cf99"
-dependencies = [
- "log",
- "opentelemetry",
- "pdk-classy",
- "pdk-core",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
 ]
 
 [[package]]

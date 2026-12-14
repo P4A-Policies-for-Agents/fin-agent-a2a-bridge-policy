@@ -17,6 +17,11 @@ use crate::{fold, Ctx};
 const DEFAULT_PAGE_SIZE: u64 = 50;
 const MAX_PAGE_SIZE: u64 = 100;
 
+/// `pageSize` defaults to 50 and is clamped to 1..=100 rather than rejected.
+fn clamp_page_size(requested: Option<u64>) -> u64 {
+    requested.unwrap_or(DEFAULT_PAGE_SIZE).clamp(1, MAX_PAGE_SIZE)
+}
+
 pub(super) fn task_id(call: &Call) -> Result<&str, A2aError> {
     call.task_id
         .as_deref()
@@ -65,10 +70,7 @@ pub async fn list<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Reply,
     let str_param = |k: &str| p.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
     let context_id = str_param("contextId");
     let status = str_param("status");
-    let page_size = uint_param(p, "pageSize")?.unwrap_or(DEFAULT_PAGE_SIZE);
-    if !(1..=MAX_PAGE_SIZE).contains(&page_size) {
-        return Err(A2aError::InvalidParams(format!("pageSize must be between 1 and {MAX_PAGE_SIZE}")));
-    }
+    let page_size = clamp_page_size(uint_param(p, "pageSize")?);
     let offset = match str_param("pageToken") {
         None => 0,
         Some(t) => t

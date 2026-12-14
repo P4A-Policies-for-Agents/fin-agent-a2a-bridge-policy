@@ -70,6 +70,12 @@ pub async fn handle<S: DataStorage>(
         Ok(e) => e,
         // Signed but not one of ours: acknowledge so Fin does not retry, store nothing.
         Err(WebhookError::UnknownEvent(_)) => return ack().into(),
+        // A status this bridge does not know will never parse on a retry either: acknowledge
+        // it (nothing stored) so Fin stops redelivering, and leave a trace.
+        Err(WebhookError::UnknownStatus(s)) => {
+            logger::warn!("[fin-agent-a2a-bridge] webhook event ignored: unknown Fin status '{s}'");
+            return ack().into();
+        }
         Err(_) => return reply(400, r#"{"error":"invalid webhook payload"}"#).into(),
     };
     // Append first (idempotent on the event id), then mark: a failed append stays
@@ -243,6 +249,15 @@ mod tests {
         let r = signed(&fake, body);
         assert_eq!((r.status, r.body.as_str()), (200, r#"{"ok":true}"#));
         assert_eq!(fake.attempts.get(), 0);
+    }
+
+    #[test]
+    fn unknown_status_acked_and_ignored() {
+        let fake = FakeStorage::default();
+        let body = br#"{"event_name":"fin_status_updated","conversation_id":"c1","status":"brand_new","created_at_ms":1}"#;
+        let r = signed(&fake, body);
+        assert_eq!((r.status, r.body.as_str()), (200, r#"{"ok":true}"#));
+        assert_eq!(fake.attempts.get(), 0, "nothing stored");
     }
 
     #[test]

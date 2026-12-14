@@ -100,16 +100,19 @@ spec:
       title: Task TTL (ms)
       description: How long task state is retained in gateway storage.
       type: integer
+      minimum: 1
       default: 86400000
     maxBlockMs:
       title: Max Block (ms)
       description: Longest time a blocking SendMessage waits for Fin before returning the current task.
       type: integer
+      minimum: 1
       default: 30000
     pollIntervalMs:
       title: Poll Interval (ms)
       description: Delay between storage polls while a request waits for Fin.
       type: integer
+      minimum: 1
       default: 500
     pushAllowedHosts:
       title: Push Allowed Hosts
@@ -129,6 +132,7 @@ spec:
       title: Agent Card Cache TTL (ms)
       description: How long the discovered Agent Card is cached in gateway storage.
       type: integer
+      minimum: 1
       default: 300000
     streamingMode:
       title: Streaming Mode
