@@ -93,6 +93,11 @@ Each item says whether it comes from the design, from Fin, or is simply unverifi
 - **The rate cap is best-effort.** `maxNewConvPerUserHour` sums per-replica counters, and the
   counts converge through gossip. Concurrent replicas can briefly allow more than the cap.
   Storage errors fail open.
+- **A retry after a failed task write can call `/fin/start` twice.** A new task calls Fin
+  first and then writes its header. If Fin accepted the call and the header write failed, the
+  client sees an error, and a retry with the same `messageId` calls `/fin/start` (or
+  `/fin/ask`, or the procedure run) again with the same conversation id. How Fin handles a
+  duplicate start for an existing conversation id has not been verified.
 - **Escalation retries can double-escalate.** A user-only escalation (no task) is guarded
   by a claim record. A retry after 30 s, while the first call's outcome was never recorded,
   calls Fin again. Two replicas retrying at the same moment can both call Fin, because a

@@ -46,9 +46,12 @@ newlines. `response_format` is sent only when `responseFormat` is configured.
 For a new task the bridge mints the Fin `conversation_id` itself:
 `sha256(len-prefixed caller id, len-prefixed messageId)` as hex. It sends that id in
 `/fin/start` or `/fin/ask`. Fin uses a caller-chosen `conversation_id` (verified live on
-`/fin/start`). The task id is the `conversation_id` in Fin's ack, falling back to the minted
-id if the ack cannot be parsed. In practice both are the same value, and it is also the A2A
-`contextId`.
+`/fin/start`). The task id is the minted id, and it is also the A2A `contextId`. Fin's ack
+must echo it: an ack whose `conversation_id` differs is refused with `UpstreamProtocol`
+(reason `UPSTREAM_PROTOCOL`) and nothing is stored. An ack that cannot be parsed is logged and
+the task is tracked under the minted id. If a header already exists at the id when the
+bridge writes it (a concurrent retry got there first), the stored header is reloaded and its
+owner must be the caller; otherwise the request is `TaskNotFound`.
 
 Consequences:
 

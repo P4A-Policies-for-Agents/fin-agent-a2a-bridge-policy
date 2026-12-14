@@ -580,6 +580,24 @@ mod pipeline {
     }
 
     #[test]
+    fn ack_with_different_conversation_id_is_refused_and_writes_nothing() {
+        let responder: Responder = Rc::new(|_: &str, _: &Value| {
+            UnitHttpResponse::new(200).with_body(r#"{"conversation_id":"someone-elses-conv","status":"thinking"}"#)
+        });
+        let (mut t, calls) = tester_with(json!({}), responder);
+        let r = t.request(rpc("SendMessage", send_params("m1", None, true)));
+        assert_eq!(rpc_error_code(&r), -32603);
+        assert_eq!(body(&r)["error"]["data"][0]["reason"], "UPSTREAM_PROTOCOL");
+        assert_eq!(body(&r)["error"]["data"][0]["domain"], "fin-agent-a2a-bridge");
+        let minted = calls.borrow()[0].1["conversation_id"].as_str().unwrap_or_default().to_string();
+        for id in [minted.as_str(), "someone-elses-conv"] {
+            assert_eq!(rpc_error_code(&t.request(rpc("GetTask", json!({"id": id})))), -32001, "{id}");
+        }
+        let list = t.request(rpc("ListTasks", json!({})));
+        assert_eq!(body(&list)["result"]["tasks"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
     fn list_tasks_scoped_to_caller() {
         let (mut t, _) = tester(json!({}));
         let a1 = start_task(&mut t, "m1");

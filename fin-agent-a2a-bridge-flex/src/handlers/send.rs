@@ -31,7 +31,7 @@ use crate::fin::client::{
 use crate::fin::model::{to_hex, EventKind, FinEvent, FinStatus};
 use crate::guard;
 use crate::store::escalate::ClaimOutcome;
-use crate::store::TaskHeader;
+use crate::store::{Store, TaskHeader};
 use crate::{fold, Ctx};
 
 /// Longest accepted `messageId`; it is hashed into the task id.
@@ -254,22 +254,41 @@ async fn open<S: DataStorage>(
     }
     let req = build(&minted, now)?;
     let body = call(ctx.client, ctx.fin, ctx.settings, &req).await.map_err(|e| e.to_a2a())?;
-    let conversation_id = match parse_ack(&body) {
-        Ok(ack) => ack.conversation_id,
-        Err(e) => {
-            // Fin accepted the call (2xx) but the ack is not as documented. Keep tracking the
-            // task under the minted id (which the request carried, when it carries one).
-            logger::warn!("[fin-agent-a2a-bridge] {e}; tracking the task under the minted conversation id");
-            minted
+    match parse_ack(&body) {
+        // The request carried the minted id, so Fin must acknowledge that id. Any other id
+        // would put the task (and the caller's message) under a conversation the ownership
+        // probe above never checked, and break retry idempotency: refuse, write nothing.
+        Ok(ack) if ack.conversation_id != minted => {
+            logger::warn!("[fin-agent-a2a-bridge] Fin acknowledged a different conversation id than requested; task not opened");
+            return Err(A2aError::UpstreamProtocol);
         }
-    };
-    let header = TaskHeader { task_id: conversation_id, user_id: ctx.user.to_string(), created_at_ms: now, mode };
-    ctx.store.put_header(&header).await.map_err(|e| {
+        Ok(_) => {}
+        // Fin accepted the call (2xx) but the ack is not as documented. Keep tracking the
+        // task under the minted id, which the request carried.
+        Err(e) => logger::warn!("[fin-agent-a2a-bridge] {e}; tracking the task under the minted conversation id"),
+    }
+    let header = TaskHeader { task_id: minted, user_id: ctx.user.to_string(), created_at_ms: now, mode };
+    let header = store_new_header(ctx.store, header, ctx.user).await?;
+    record_user_message(ctx, &header.task_id, input, now).await?;
+    Ok((header, true))
+}
+
+/// Writes a new task's header. When a header already exists at that id (`put_header` is
+/// `Ok(false)`: a concurrent retry got there first), the stored header is reloaded and must
+/// belong to `user`; another owner is `TaskNotFound`. Returns the header now stored.
+async fn store_new_header<S: DataStorage>(store: &Store<'_, S>, header: TaskHeader, user: &str) -> Result<TaskHeader, A2aError> {
+    let created = store.put_header(&header).await.map_err(|e| {
         logger::warn!("[fin-agent-a2a-bridge] could not store task header: {e}");
         A2aError::Internal("storage unavailable".into())
     })?;
-    record_user_message(ctx, &header.task_id, input, now).await?;
-    Ok((header, true))
+    if created {
+        return Ok(header);
+    }
+    match store.load_header(&header.task_id).await {
+        Some(existing) if existing.user_id == user => Ok(existing),
+        Some(_) => Err(A2aError::TaskNotFound),
+        None => Err(A2aError::Internal("storage unavailable".into())),
+    }
 }
 
 async fn start<S: DataStorage>(ctx: &Ctx<'_, S>, input: &Input) -> Result<TaskHeader, A2aError> {
@@ -465,6 +484,28 @@ mod tests {
         for p in cases {
             assert!(matches!(parse_input(&p), Err(A2aError::InvalidParams(_))), "{p}");
         }
+    }
+
+    fn header(id: &str, user: &str) -> TaskHeader {
+        TaskHeader { task_id: id.into(), user_id: user.into(), created_at_ms: 1, mode: Mode::Conversation }
+    }
+
+    #[test]
+    fn store_new_header_checks_owner_of_an_existing_header() {
+        use crate::store::testutil::{block_on, FakeStorage};
+        let fake = FakeStorage::default();
+        let store = Store::new(&fake, "a");
+        block_on(async {
+            // New: written and returned.
+            assert_eq!(store_new_header(&store, header("t1", "alice"), "alice").await, Ok(header("t1", "alice")));
+            // Ok(false), same owner: the stored header is returned.
+            let mut retry = header("t1", "alice");
+            retry.created_at_ms = 99;
+            assert_eq!(store_new_header(&store, retry, "alice").await, Ok(header("t1", "alice")));
+            // Ok(false), another owner: refused.
+            store.put_header(&header("t2", "bob")).await.unwrap();
+            assert_eq!(store_new_header(&store, header("t2", "alice"), "alice").await, Err(A2aError::TaskNotFound));
+        });
     }
 
     #[test]
