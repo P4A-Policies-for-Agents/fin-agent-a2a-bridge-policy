@@ -127,8 +127,9 @@ Message rules (`src/handlers/send.rs`):
   is usually `TASK_STATE_WORKING`). Otherwise the call waits until the task settles
   (`INPUT_REQUIRED`, `COMPLETED`, `FAILED` or `CANCELED`) or `maxBlockMs` runs out, then
   returns the task as it is.
-- Other `configuration` fields (for example an inline push config or `historyLength`) are
-  ignored. Use the push config operations instead.
+- Other `configuration` fields are ignored: `historyLength` (the returned task carries its
+  full history), `acceptedOutputModes` and an inline push config. Use the push config
+  operations instead.
 
 Follow-up rules:
 
@@ -174,10 +175,13 @@ history messages. The result is the bare task object.
 |---|---|---|
 | `contextId` | none | Only the task with this id (`contextId = taskId`). |
 | `status` | none | Only tasks in this state, for example `TASK_STATE_INPUT_REQUIRED`. |
-| `pageSize` | 50 | 1 to 100. Anything else is `InvalidParams`. |
+| `pageSize` | 50 | Clamped to 1 to 100 (a larger or zero value is not an error). |
 | `pageToken` | none | Offset token from the previous page's `nextPageToken`. |
 | `historyLength` | full | Trims each task's history. |
 | `includeArtifacts` | `false` | When false, artifacts are stripped. |
+| `statusTimestampAfter` | none | Not supported. It is ignored. |
+
+Task ids and push config ids longer than 128 characters are rejected with `InvalidParams`.
 
 Only the caller's own tasks are listed, from the per-user task index. The index keeps the
 newest 200 task ids per user on each replica; when a new task is created at the cap, the

@@ -106,3 +106,7 @@ the same way:
   call loads at most `pageSize` tasks.
 - The blocking `SendMessage` and the stream re-read the events every `pollIntervalMs`
   (default 500 ms) until the task settles or the wait ends.
+
+**Replied event ids.** A `fin_replied` event id is derived from the reply body and its
+`created_at_ms`. Two identical replies in the same millisecond share an id, so the second is
+treated as a redelivery and is not stored. This only affects display and is harmless.

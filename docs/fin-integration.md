@@ -91,7 +91,9 @@ Handling (`src/handlers/webhook.rs`):
    string or an RFC 3339 timestamp).
    - `fin_replied`: `message.body`, `message.format` (default `html`), `message.sources[]`
      (`title`, `type`, `url`) and an optional `status`. An unknown status is ignored.
-   - `fin_status_updated`: `status` (required, must be known) and an optional `reason`.
+   - `fin_status_updated`: `status` (required) and an optional `reason`. A status the bridge
+     does not know gets 200 `{"ok":true}`, a warning in the log and nothing stored, the same
+     as an unknown `event_name`, so Fin does not retry it.
    - `csat_requested`: recorded, with no effect on the task.
    - Any other `event_name` gets 200 `{"ok":true}` and nothing is stored.
    - A malformed known event gets 400 `{"error":"invalid webhook payload"}`.

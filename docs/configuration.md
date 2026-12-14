@@ -22,7 +22,7 @@ properties may quote the rejected value (for example an unknown region).
 
 | Property | Type | Default | Allowed values | Effect |
 |---|---|---|---|---|
-| `webhookSecret` | string, **required**, sensitive | none | non-empty (not trimmed) | HMAC-SHA256 key that verifies the `X-Fin-Agent-API-Webhook-Signature` header on Fin webhooks. Copy it from the Intercom Developer Hub. |
+| `webhookSecret` | string, **required**, sensitive | none | non-empty after trimming surrounding whitespace | HMAC-SHA256 key that verifies the `X-Fin-Agent-API-Webhook-Signature` header on Fin webhooks. Copy it from the Intercom Developer Hub. |
 | `webhookPath` | string | `/fin/webhook` | must start with `/` | Path that receives Fin webhooks. It matches both with and without the API instance base path, so the callback URL is `<your-gateway-host><base-path><webhookPath>`. |
 
 ### Conversation behaviour
@@ -49,7 +49,7 @@ one, one longer than 256 characters or one with control characters is rejected w
 | Property | Type | Default | Allowed values | Effect |
 |---|---|---|---|---|
 | `taskTtlMs` | integer | `86400000` (24 h) | 1 to 4294967295 | TTL of the remote data store that holds all task state. After it, tasks, events, push configs and dedupe markers expire. |
-| `maxBlockMs` | integer | `30000` | at least 1 | Longest a blocking `SendMessage` waits for the task to settle. It also caps the 10 s streaming window. |
+| `maxBlockMs` | integer | `30000` | at least 1 | Longest a blocking `SendMessage` waits for the task to settle. It also caps the 10 s streaming window. There is no upper bound in the schema, and behaviour of a request held longer than about 31.5 s is unverified. |
 | `pollIntervalMs` | integer | `500` | at least 1, and not more than `maxBlockMs` | Delay between storage reads while a request waits. Lower values answer sooner and read storage more often. |
 | `cardTtlMs` | integer | `300000` (5 min) | at least 1 | How long the procedures discovered for the public agent card are cached. A failed discovery is cached for `min(cardTtlMs, 30000)`. |
 

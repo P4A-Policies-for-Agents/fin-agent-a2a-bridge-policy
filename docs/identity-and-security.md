@@ -65,7 +65,26 @@ identities.
 - An empty secret never verifies. The schema also requires the secret.
 - A valid signature only proves the body came from someone who knows the secret. Rotate the
   secret in the Developer Hub and the binding together. A replay of a genuine webhook is
-  harmless: it has the same event id and is de-duplicated.
+  de-duplicated by event id on the replica that saw it, but the marker is per replica and
+  expires, so a replay can re-send push notifications. It cannot change task state. See
+  [limitations.md](limitations.md).
+
+## Notes on trust boundaries
+
+- **Header identity needs overwrite, not append.** In header mode the bridge needs exactly
+  one instance of the header. If the trusted front policy adds the header instead of
+  overwriting it, the client's own instance is still present, the request has two instances
+  and it is rejected as "caller identity is missing".
+- **Webhook exemption.** Exempt the exact webhook path and the `POST` method from the
+  authentication policy, not a prefix. See [deployment.md](deployment.md).
+- **Procedure ids.** Any syntactically safe `run_procedure_<id>` is accepted; Fin decides
+  whether the caller may run it.
+- **Plaintext at rest.** Push secrets and conversation content are stored in plaintext in
+  the remote storage and expire with `taskTtlMs`.
+- **`webhookSecret` strength.** No minimum is enforced; use a long random secret.
+- **Allow-listed push hosts.** The gateway sends client-chosen paths and credentials to them
+  from its own address, so they must not trust that address.
+- **Card cost.** Card requests can drive Fin capability calls; rate-limit them.
 
 ## Push notification SSRF controls
 

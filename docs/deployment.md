@@ -52,6 +52,9 @@ Intercom ── signed webhook ──▶ POST <base>/fin/webhook ─────
   bridge answers A2A traffic, the agent card and the webhook itself. Only traffic it does not
   recognise as A2A (for example `GET` on the base path) reaches the upstream. Choose an
   upstream that is harmless for that traffic.
+- **Outbound TLS (Flex 1.13).** A `tls-outbound` binding has no effect on the services this
+  policy registers itself. They use the system CA bundle, so push receivers need publicly
+  trusted certificates. See [limitations.md](limitations.md).
 - The Intercom host is derived from `region` and registered as an outbound service when the
   policy starts. It does not need to be the upstream.
 - Each host in `pushAllowedHosts` is registered the same way. Adding a host is a
@@ -75,7 +78,10 @@ Observed in practice:
 - The webhook needs no authentication policy, because the bridge verifies Intercom's HMAC
   signature. Intercom cannot send your gateway credentials, so if your authentication policy
   applies to every path, exempt `<base>/fin/webhook` (for example with a resource-level
-  condition). Otherwise Intercom's calls are rejected before they reach the bridge.
+  condition). Otherwise Intercom's calls are rejected before they reach the bridge. Exempt
+  that exact path and the `POST` method only, never a prefix such as `/fin/*`: A2A routes
+  accept one leading tenant segment, so `<base>/fin/message:send` is a valid A2A route and
+  would skip authentication under a wildcard exemption.
 
 ### Webhook URL
 
