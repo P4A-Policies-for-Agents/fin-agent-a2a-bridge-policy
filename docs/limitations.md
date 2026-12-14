@@ -63,8 +63,13 @@ Each item says whether it comes from the design, from Fin, or is simply unverifi
 - **TTL.** All state expires after `taskTtlMs`. There is no explicit delete, and no archive.
 - **Unknown conversations.** Webhook events for conversations the bridge did not start are
   stored until the TTL.
-- **ListTasks cost** grows with the number of tasks the user has within the TTL. Every task
-  is folded on each call.
+- **Event cap: 500 events per task per replica.** Past it, new user messages and cancels
+  are `InvalidParams`, and new Fin webhook events for the task are acknowledged but dropped,
+  so the task stops changing. Start a new task for a conversation that long.
+- **ListTasks lists at most the newest 200 tasks per user per replica.** Older tasks drop
+  out of the index (they stay readable with `GetTask` until the TTL). Order is newest
+  created first, not most recently updated, and the `status` filter applies within each page,
+  so a filtered page can be short.
 - **Not encrypted at rest.** Task content and push credentials sit in the gateway store in
   clear text.
 
@@ -88,6 +93,11 @@ Each item says whether it comes from the design, from Fin, or is simply unverifi
 - **The rate cap is best-effort.** `maxNewConvPerUserHour` sums per-replica counters, and the
   counts converge through gossip. Concurrent replicas can briefly allow more than the cap.
   Storage errors fail open.
+- **A retry after a failed task write can call `/fin/start` twice.** A new task calls Fin
+  first and then writes its header. If Fin accepted the call and the header write failed, the
+  client sees an error, and a retry with the same `messageId` calls `/fin/start` (or
+  `/fin/ask`, or the procedure run) again with the same conversation id. How Fin handles a
+  duplicate start for an existing conversation id has not been verified.
 - **Escalation retries can double-escalate.** A user-only escalation (no task) is guarded
   by a claim record. A retry after 30 s, while the first call's outcome was never recorded,
   calls Fin again. Two replicas retrying at the same moment can both call Fin, because a
@@ -96,3 +106,34 @@ Each item says whether it comes from the design, from Fin, or is simply unverifi
   Fin's capabilities endpoint. A failed fetch is remembered for at most 30 s.
 - **Body size.** Requests over 1 MiB are rejected. On a deployed gateway, a large webhook
   body was refused by the gateway with a plain-text `413` before the policy saw it.
+
+## Operations and security notes
+
+- **Registry growth with per-restart replica ids.** Each live write refreshes the replica
+  registry's TTL, and a registered id is never removed. If the gateway reports a new instance
+  name on every restart (for example per-pod names), dead ids accumulate and every read fans
+  out over all of them, so read cost grows over time. Stale entries are not skipped yet.
+- **TLS for self-registered services (Flex 1.13).** A `tls-outbound` binding has no effect on
+  services the policy registers itself (the Intercom service and the push host services). They
+  use the system CA bundle, so push receivers need publicly trusted certificates. A private or
+  self-signed CA cannot be trusted, and validation cannot be turned off.
+- **Replay of a genuine webhook.** The dedupe marker is per replica and expires with the
+  TTL, and the event time is not checked. A replay that reaches another replica, or one that
+  arrives after the marker expired while the event list still lives, can re-send push
+  notifications for that task. It cannot change task state.
+- **Fin call volume from the cards.** The extended card makes an uncached capabilities call
+  per request, and the public card has no single-flight lock on expiry. Rate-limit the card
+  paths with a gateway policy.
+- **Any procedure id is runnable.** `run_procedure_<id>` accepts any syntactically safe id,
+  not only the procedures advertised to the caller. Authorization rests on Fin.
+- **Plaintext at rest.** Push secrets (tokens and credentials) and conversation content are
+  stored unencrypted in the remote data storage, bounded by `taskTtlMs`. PDK data-store
+  encryption is experimental and is not enabled.
+- **No minimum strength for `webhookSecret`.** Any non-empty value is accepted after
+  trimming. Use a long random secret from the Developer Hub.
+- **Push is a confused deputy within allowed hosts.** A client chooses the path, query,
+  `Authorization` value and notification token sent to an allow-listed host, from the
+  gateway's egress address. Do not list hosts that trust the gateway's address.
+- **Per-request storage read and pass-through.** Every request, including pass-through and
+  card requests, first checks that this replica is registered. Non-card traffic that is not
+  A2A goes to the upstream, which should be a harmless sink.

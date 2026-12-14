@@ -26,13 +26,21 @@ another see the same task.
 |---|---|---|
 | `replica-registry` | Set of replica ids. The only shared key. | At start-up, and re-asserted on every request if this replica is missing |
 | `pod:{r}:task:{id}` | Task header: task id, owner user id, creation time, mode (`conversation` or `stateless-ask`) | Once per task (`Absent`) |
-| `pod:{r}:user:{user}` | List of the user's task ids | When a task is created |
-| `pod:{r}:ev:{conversation}` | This replica's list of events for the conversation (Fin webhook events and local events) | Append per event |
+| `pod:{r}:user:{user}` | List of the user's task ids, the newest 200 per replica | When a task is created |
+| `pod:{r}:ev:{conversation}` | This replica's list of events for the conversation (Fin webhook events and local events), at most 500 per replica | Append per event |
 | `pod:{r}:seen:{eventId}` | Marker that this replica has processed a webhook event | First delivery (`Absent`) |
 | `pod:{r}:push:{taskId}` | Push config records and tombstones, at most 20 per replica | Create and Delete |
 | `pod:{r}:esc:{mintedId}` | Claim record for a user-only escalation | See [fin-integration.md](fin-integration.md#escalation) |
 | `pod:{r}:cnt:conv:{user}:{hour}` | This replica's count of new conversations for the rate cap | Before each new Fin conversation, when the cap is on |
 | `pod:{r}:card` | Cached procedure list for the agent card | After a capabilities fetch |
+
+**Event cap.** One replica keeps at most 500 events per conversation
+(`MAX_EVENTS_PER_TASK`). Every append rewrites the whole list and every read deserialises it,
+so the cap bounds both. An append past the cap is refused: a caller's `SendMessage` or
+`CancelTask` gets `InvalidParams` ("task has reached its event limit"), and a webhook event
+for the task is acknowledged with 200 and dropped (a redelivery could never be stored).
+A repeated user-only escalation that Fin answers with a conversation that is already
+escalated appends nothing.
 
 Read-modify-write cycles use CAS with at most 8 retries. If they are exhausted, the request
 fails with an internal error. The registry is the exception: two replicas registering at once
@@ -93,7 +101,12 @@ the same way:
 
 - One request reads the registry, then one key per replica for each record it needs.
 - `GetTask` reads the header and the event lists.
-- `ListTasks` folds **every** task of the user on each call, before it filters and pages, so
-  its cost grows with the number of tasks the user has within the TTL.
+- `ListTasks` reads the user's id index (at most 200 ids per replica, oldest dropped
+  first), pages over the ids, and only then loads and folds the tasks of that page, so one
+  call loads at most `pageSize` tasks.
 - The blocking `SendMessage` and the stream re-read the events every `pollIntervalMs`
   (default 500 ms) until the task settles or the wait ends.
+
+**Replied event ids.** A `fin_replied` event id is derived from the reply body and its
+`created_at_ms`. Two identical replies in the same millisecond share an id, so the second is
+treated as a redelivery and is not stored. This only affects display and is harmless.

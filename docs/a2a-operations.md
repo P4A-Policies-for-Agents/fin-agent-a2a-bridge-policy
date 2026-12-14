@@ -115,7 +115,9 @@ Message rules (`src/handlers/send.rs`):
 - `message` is required and must be a valid A2A `Message`, with `role` `ROLE_USER`.
 - `messageId` must be 1 to 256 characters after trimming. It is the idempotency key: a retry
   of a new-task `SendMessage` with the same caller and `messageId` returns the same task
-  without a second Fin call.
+  without a second Fin call. A follow-up retried with the same `messageId` on the same
+  `taskId` is deduplicated the same way (see
+  [fin-integration.md](fin-integration.md#one-id-taskid--contextid--conversation_id)).
 - Only `text` parts are used. They are joined with newlines, and at least one non-blank text
   part is required. Other part kinds (`raw`, `url`, `data`) are ignored.
 - `taskId` continues an existing task. When both `taskId` and `contextId` are set they must
@@ -125,8 +127,9 @@ Message rules (`src/handlers/send.rs`):
   is usually `TASK_STATE_WORKING`). Otherwise the call waits until the task settles
   (`INPUT_REQUIRED`, `COMPLETED`, `FAILED` or `CANCELED`) or `maxBlockMs` runs out, then
   returns the task as it is.
-- Other `configuration` fields (for example an inline push config or `historyLength`) are
-  ignored. Use the push config operations instead.
+- Other `configuration` fields are ignored: `historyLength` (the returned task carries its
+  full history), `acceptedOutputModes` and an inline push config. Use the push config
+  operations instead.
 
 Follow-up rules:
 
@@ -172,13 +175,23 @@ history messages. The result is the bare task object.
 |---|---|---|
 | `contextId` | none | Only the task with this id (`contextId = taskId`). |
 | `status` | none | Only tasks in this state, for example `TASK_STATE_INPUT_REQUIRED`. |
-| `pageSize` | 50 | 1 to 100. Anything else is `InvalidParams`. |
+| `pageSize` | 50 | Clamped to 1 to 100 (a larger or zero value is not an error). |
 | `pageToken` | none | Offset token from the previous page's `nextPageToken`. |
 | `historyLength` | full | Trims each task's history. |
 | `includeArtifacts` | `false` | When false, artifacts are stripped. |
+| `statusTimestampAfter` | none | Not supported. It is ignored. |
 
-Only the caller's own tasks are listed. They are sorted by `status.timestamp`, newest
-first, then by id. The result is
+Task ids and push config ids longer than 128 characters are rejected with `InvalidParams`.
+
+Only the caller's own tasks are listed, from the per-user task index. The index keeps the
+newest 200 task ids per user on each replica; when a new task is created at the cap, the
+oldest id drops out of the index. That task still exists (`GetTask` works until the TTL),
+but `ListTasks` no longer lists it. Tasks are listed in index order, newest created first on
+each replica (own replica first). Paging runs over the ids before any task is loaded, so one
+call folds at most `pageSize` tasks. `contextId` filters the ids; `status` is applied within
+the page, so a filtered page can hold fewer than `pageSize` tasks (keep following
+`nextPageToken`). `totalSize` is the number of indexed ids that match `contextId`. The
+result is
 `{"tasks":[...],"nextPageToken":"<offset or empty>","pageSize":50,"totalSize":<n>}`.
 `nextPageToken` is `""` on the last page.
 
@@ -238,10 +251,10 @@ header and no identity. Response headers: `cache-control: public, max-age=60` an
   ],
   "capabilities": {"streaming": true, "pushNotifications": false, "extendedAgentCard": true},
   "defaultInputModes": ["text/plain"],
-  "defaultOutputModes": ["text/plain"],
+  "defaultOutputModes": ["text/html"],
   "skills": [
-    {"id": "ask", "name": "Ask Fin", "description": "Ask Fin a support question; follow-up messages continue the conversation.", "tags": ["support", "fin"]},
-    {"id": "escalate", "name": "Escalate to a human", "description": "Hand the conversation over to a human support agent.", "tags": ["support", "escalation"]}
+    {"id": "ask", "name": "Ask Fin", "description": "Ask Fin a support question; follow-up messages continue the conversation.", "tags": ["support", "fin"], "outputModes": ["text/html"]},
+    {"id": "escalate", "name": "Escalate to a human", "description": "Hand the conversation over to a human support agent.", "tags": ["support", "escalation"], "outputModes": ["text/html"]}
   ]
 }
 ```
@@ -253,6 +266,10 @@ header and no identity. Response headers: `cache-control: public, max-age=60` an
   [deployment.md](deployment.md#companion-policies).
 - **`pushNotifications`** is true only when `pushAllowedHosts` is non-empty. The description
   changes to match.
+- **Output modes:** `defaultOutputModes` and every skill's `outputModes` follow
+  `responseFormat`, the format Fin answers in: omitted or `html` gives `["text/html"]`,
+  `markdown` gives `["text/markdown"]` (and `plain`, if Fin's format were ever set to it,
+  gives `["text/plain"]`). The example above uses the default.
 - **No `securitySchemes`** are declared. Authentication belongs to your gateway policies.
 - **Procedures:** when `discoveryUserId` is set, the card also lists one
   `run_procedure_<id>` skill per Fin procedure (at most 50), tagged `procedure` and `fin`.
@@ -270,35 +287,42 @@ JSON-RPC errors are HTTP 200 with an in-band error. `data` holds one `google.rpc
 
 ```json
 {"jsonrpc":"2.0","id":2,"error":{"code":-32001,"message":"Task not found",
-  "data":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TASK_NOT_FOUND","domain":"fin-agent-a2a-bridge"}]}}
+  "data":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TASK_NOT_FOUND","domain":"a2a-protocol.org"}]}}
 ```
 
 HTTP+JSON errors use the HTTP status and a `google.rpc.Status` body:
 
 ```json
 {"error":{"code":404,"status":"NOT_FOUND","message":"Task not found",
-  "details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TASK_NOT_FOUND","domain":"fin-agent-a2a-bridge"}]}}
+  "details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TASK_NOT_FOUND","domain":"a2a-protocol.org"}]}}
 ```
+
+`ErrorInfo.domain` is `a2a-protocol.org` for the standard A2A and JSON-RPC reasons, so clients
+and gateway policies that branch on `(domain, reason)` recognise them. The bridge-specific
+reasons (`UPSTREAM_*`, `PAYLOAD_TOO_LARGE` and the -32029 rate limit) use the domain
+`fin-agent-a2a-bridge`. The `domain` column gives it per reason.
 
 `ErrorInfo.metadata.detail` carries the specific reason for `InvalidParams`,
 `InvalidRequest`, `UnsupportedOperation`, `Upstream` and `Internal`. `RateLimited` carries
 `metadata.retryAfterSeconds` (a string) and a `retry-after` response header on both bindings.
 
-| Error | JSON-RPC code | HTTP | `status` | `reason` | Typical cause |
-|---|---|---|---|---|---|
-| VersionNotSupported | -32009 | 400 | FAILED_PRECONDITION | VERSION_NOT_SUPPORTED | Missing or wrong `A2A-Version` |
-| MethodNotFound | -32601 | 404 | NOT_FOUND | METHOD_NOT_FOUND | Unknown method or route, v0.3 name |
-| InvalidParams | -32602 | 400 | INVALID_ARGUMENT | INVALID_PARAMS | Bad message, skill, page size, push config. Missing identity. |
-| TaskNotFound | -32001 | 404 | NOT_FOUND | TASK_NOT_FOUND | Unknown task, another caller's task, unknown push config, Fin 404 |
-| TaskNotCancelable | -32002 | 409 | FAILED_PRECONDITION | TASK_NOT_CANCELLABLE | Cancel on `COMPLETED` or `FAILED` |
-| UnsupportedOperation | -32004 | 400 | UNIMPLEMENTED | UNSUPPORTED_OPERATION | Follow-up on a busy, terminal or stateless task. Subscribe to a terminal task. |
-| UpstreamAuth | -32603 | 502 | UNAVAILABLE | UPSTREAM_AUTH_FAILED | Fin answered 401 or 403 (check `accessToken`) |
-| RateLimited | -32029 | 429 | RESOURCE_EXHAUSTED | RESOURCE_EXHAUSTED | Fin 429, or `maxNewConvPerUserHour` reached |
-| Upstream | -32603 | 502 | UNAVAILABLE | UPSTREAM_ERROR | Other Fin status ("Fin returned HTTP &lt;n&gt;"), "Fin is unreachable" (including the 10 s timeout), "Fin returned an invalid response", an escalation already in progress |
-| Internal | -32603 | 500 | INTERNAL | INTERNAL | "storage unavailable" (a write to the data store failed), "temporarily unavailable" (push config write), serialization failure |
-| ParseError | -32700 | 400 | INVALID_ARGUMENT | PARSE_ERROR | Body is not JSON |
-| InvalidRequest | -32600 | 400 | INVALID_ARGUMENT | INVALID_REQUEST | `jsonrpc` is not `"2.0"`, `method` missing |
-| PayloadTooLarge | -32600 | 413 | INVALID_ARGUMENT | PAYLOAD_TOO_LARGE | Body over 1 MiB |
+| Error | JSON-RPC code | HTTP | `status` | `reason` | `domain` | Typical cause |
+|---|---|---|---|---|---|---|
+| VersionNotSupported | -32009 | 400 | FAILED_PRECONDITION | VERSION_NOT_SUPPORTED | `a2a-protocol.org` | Missing or wrong `A2A-Version` |
+| MethodNotFound | -32601 | 404 | NOT_FOUND | METHOD_NOT_FOUND | `a2a-protocol.org` | Unknown method or route, v0.3 name |
+| InvalidParams | -32602 | 400 | INVALID_ARGUMENT | INVALID_PARAMS | `a2a-protocol.org` | Bad message, skill, page size, push config. Missing identity. |
+| TaskNotFound | -32001 | 404 | NOT_FOUND | TASK_NOT_FOUND | `a2a-protocol.org` | Unknown task, another caller's task, unknown push config, Fin 404 |
+| TaskNotCancelable | -32002 | 409 | FAILED_PRECONDITION | TASK_NOT_CANCELLABLE | `a2a-protocol.org` | Cancel on `COMPLETED` or `FAILED` |
+| PushNotificationNotSupported | -32003 | 400 | UNIMPLEMENTED | PUSH_NOTIFICATION_NOT_SUPPORTED | `a2a-protocol.org` | Any of the four push config methods while push is disabled (`pushAllowedHosts` empty) |
+| UnsupportedOperation | -32004 | 400 | UNIMPLEMENTED | UNSUPPORTED_OPERATION | `a2a-protocol.org` | Follow-up on a busy, terminal or stateless task. Subscribe to a terminal task. |
+| UpstreamAuth | -32603 | 502 | UNAVAILABLE | UPSTREAM_AUTH_FAILED | `fin-agent-a2a-bridge` | Fin answered 401 or 403 (check `accessToken`) |
+| RateLimited | -32029 | 429 | RESOURCE_EXHAUSTED | RESOURCE_EXHAUSTED | `fin-agent-a2a-bridge` | Fin 429, or `maxNewConvPerUserHour` reached |
+| Upstream | -32603 | 502 | UNAVAILABLE | UPSTREAM_ERROR | `fin-agent-a2a-bridge` | Other Fin status ("Fin returned HTTP &lt;n&gt;"), "Fin is unreachable" (including the 10 s timeout), "Fin returned an invalid response", an escalation already in progress |
+| UpstreamProtocol | -32603 | 502 | UNAVAILABLE | UPSTREAM_PROTOCOL | `fin-agent-a2a-bridge` | Fin acknowledged a new task under a different conversation id than the one the bridge sent; nothing is stored |
+| Internal | -32603 | 500 | INTERNAL | INTERNAL | `a2a-protocol.org` | "storage unavailable" (a write to the data store failed), "temporarily unavailable" (push config write), serialization failure |
+| ParseError | -32700 | 400 | INVALID_ARGUMENT | PARSE_ERROR | `a2a-protocol.org` | Body is not JSON |
+| InvalidRequest | -32600 | 400 | INVALID_ARGUMENT | INVALID_REQUEST | `a2a-protocol.org` | `jsonrpc` is not `"2.0"`, `method` missing |
+| PayloadTooLarge | -32600 | 413 | INVALID_ARGUMENT | PAYLOAD_TOO_LARGE | `fin-agent-a2a-bridge` | Body over 1 MiB |
 
 Streaming calls raise every error before the body is built, so a streaming error is a
 plain error response, never an SSE frame.

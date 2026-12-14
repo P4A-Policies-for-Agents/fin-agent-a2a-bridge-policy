@@ -46,9 +46,12 @@ newlines. `response_format` is sent only when `responseFormat` is configured.
 For a new task the bridge mints the Fin `conversation_id` itself:
 `sha256(len-prefixed caller id, len-prefixed messageId)` as hex. It sends that id in
 `/fin/start` or `/fin/ask`. Fin uses a caller-chosen `conversation_id` (verified live on
-`/fin/start`). The task id is the `conversation_id` in Fin's ack, falling back to the minted
-id if the ack cannot be parsed. In practice both are the same value, and it is also the A2A
-`contextId`.
+`/fin/start`). The task id is the minted id, and it is also the A2A `contextId`. Fin's ack
+must echo it: an ack whose `conversation_id` differs is refused with `UpstreamProtocol`
+(reason `UPSTREAM_PROTOCOL`) and nothing is stored. An ack that cannot be parsed is logged and
+the task is tracked under the minted id. If a header already exists at the id when the
+bridge writes it (a concurrent retry got there first), the stored header is reloaded and its
+owner must be the caller; otherwise the request is `TaskNotFound`.
 
 Consequences:
 
@@ -57,6 +60,12 @@ Consequences:
 - Retrying a new-task `SendMessage` with the same `messageId` by the same caller returns the
   existing task without calling Fin again.
 - Two different callers using the same `messageId` get different conversations.
+- Follow-ups and procedure runs on an existing task (`taskId` set) are deduplicated by
+  `messageId` too: before calling `/fin/reply` (or the procedure endpoint) the bridge checks
+  the task's events for a user message with the same `messageId`. If one exists, Fin is not
+  called again and the task is returned as it stands, whatever its state. The check runs on
+  the events visible to the replica, so a retry that races the first request (before its user
+  message is stored or replicated) can still reach Fin twice.
 
 An escalation *without* a task is different: Fin picks the conversation, so the task is
 tracked under the `conversation_id` in Fin's ack. That field is required, and its absence is
@@ -82,7 +91,9 @@ Handling (`src/handlers/webhook.rs`):
    string or an RFC 3339 timestamp).
    - `fin_replied`: `message.body`, `message.format` (default `html`), `message.sources[]`
      (`title`, `type`, `url`) and an optional `status`. An unknown status is ignored.
-   - `fin_status_updated`: `status` (required, must be known) and an optional `reason`.
+   - `fin_status_updated`: `status` (required) and an optional `reason`. A status the bridge
+     does not know gets 200 `{"ok":true}`, a warning in the log and nothing stored, the same
+     as an unknown `event_name`, so Fin does not retry it.
    - `csat_requested`: recorded, with no effect on the task.
    - Any other `event_name` gets 200 `{"ok":true}` and nothing is stored.
    - A malformed known event gets 400 `{"error":"invalid webhook payload"}`.

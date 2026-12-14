@@ -342,6 +342,28 @@ mod pipeline {
     }
 
     #[test]
+    fn retried_followup_same_message_id_calls_fin_once() {
+        let (mut t, calls) = tester(json!({}));
+        let id = start_task(&mut t, "m1");
+        inject(&mut t, &id, 1_000, status_event(FinStatus::AwaitingUserReply));
+        t.sleep(Duration::from_secs(5));
+        let first = t.request(rpc("SendMessage", send_params("m2", Some(&id), true)));
+        assert_eq!(body(&first)["result"]["task"]["id"], id.as_str());
+        // A retry while Fin is still working returns the task, not an error ...
+        let retry = t.request(rpc("SendMessage", send_params("m2", Some(&id), true)));
+        assert_eq!(body(&retry)["result"]["task"]["id"], id.as_str(), "{}", body(&retry));
+        // ... and so does one after Fin asked for input again: Fin is not called a second time.
+        inject(&mut t, &id, 4_000_000_000_000, status_event(FinStatus::AwaitingUserReply));
+        t.sleep(Duration::from_secs(5));
+        let retry = t.request(rpc("SendMessage", send_params("m2", Some(&id), true)));
+        assert_eq!(state_of(&body(&retry)["result"]["task"]), "TASK_STATE_INPUT_REQUIRED");
+        assert_eq!(calls_to(&calls, "/fin/reply").len(), 1);
+        // A new messageId is a new turn.
+        t.request(rpc("SendMessage", send_params("m3", Some(&id), true)));
+        assert_eq!(calls_to(&calls, "/fin/reply").len(), 2);
+    }
+
+    #[test]
     fn followup_while_working_is_rejected() {
         let (mut t, calls) = tester(json!({}));
         let id = start_task(&mut t, "m1");
@@ -558,6 +580,24 @@ mod pipeline {
     }
 
     #[test]
+    fn ack_with_different_conversation_id_is_refused_and_writes_nothing() {
+        let responder: Responder = Rc::new(|_: &str, _: &Value| {
+            UnitHttpResponse::new(200).with_body(r#"{"conversation_id":"someone-elses-conv","status":"thinking"}"#)
+        });
+        let (mut t, calls) = tester_with(json!({}), responder);
+        let r = t.request(rpc("SendMessage", send_params("m1", None, true)));
+        assert_eq!(rpc_error_code(&r), -32603);
+        assert_eq!(body(&r)["error"]["data"][0]["reason"], "UPSTREAM_PROTOCOL");
+        assert_eq!(body(&r)["error"]["data"][0]["domain"], "fin-agent-a2a-bridge");
+        let minted = calls.borrow()[0].1["conversation_id"].as_str().unwrap_or_default().to_string();
+        for id in [minted.as_str(), "someone-elses-conv"] {
+            assert_eq!(rpc_error_code(&t.request(rpc("GetTask", json!({"id": id})))), -32001, "{id}");
+        }
+        let list = t.request(rpc("ListTasks", json!({})));
+        assert_eq!(body(&list)["result"]["tasks"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
     fn list_tasks_scoped_to_caller() {
         let (mut t, _) = tester(json!({}));
         let a1 = start_task(&mut t, "m1");
@@ -592,8 +632,31 @@ mod pipeline {
         assert_eq!(b["totalSize"], 1);
         assert_eq!(b["tasks"][0]["id"], a1.as_str());
 
+        // pageSize is clamped to 1..=100, never rejected.
         let r = t.request(rpc("ListTasks", json!({"pageSize": 0})));
-        assert_eq!(rpc_error_code(&r), -32602);
+        assert_eq!(r.status_code(), 200);
+        assert_eq!(body(&r)["result"]["pageSize"], 1);
+        let r = t.request(rpc("ListTasks", json!({"pageSize": 100000})));
+        assert_eq!(body(&r)["result"]["pageSize"], 100);
+    }
+
+    #[test]
+    fn list_tasks_pages_before_loading_and_filters_status_within_page() {
+        let (mut t, _) = tester(json!({}));
+        let ids: Vec<String> = (0..5).map(|i| start_task(&mut t, &format!("m{i}"))).collect();
+        inject(&mut t, &ids[3], 1_000, status_event(FinStatus::AwaitingUserReply));
+        let r = t.request(rpc("ListTasks", json!({"pageSize": 2})));
+        let b = body(&r);
+        let got: Vec<&str> = b["result"]["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+        assert_eq!(got, vec![ids[4].as_str(), ids[3].as_str()], "newest indexed first");
+        assert_eq!(b["result"]["totalSize"], 5);
+        assert_eq!(b["result"]["nextPageToken"], "2");
+        // The status filter applies within the page of ids: page 1 holds only ids[3].
+        let r = t.request(rpc("ListTasks", json!({"pageSize": 2, "status": "TASK_STATE_INPUT_REQUIRED"})));
+        let b = body(&r);
+        assert_eq!(b["result"]["tasks"].as_array().map(Vec::len), Some(1));
+        assert_eq!(b["result"]["tasks"][0]["id"], ids[3].as_str());
+        assert_eq!(b["result"]["nextPageToken"], "2");
     }
 
     #[test]
@@ -1375,6 +1438,44 @@ mod pipeline {
     }
 
     #[test]
+    fn card_output_modes_follow_response_format() {
+        for (extra, mode) in [(json!({}), "text/html"), (json!({"responseFormat": "html"}), "text/html"), (json!({"responseFormat": "markdown"}), "text/markdown")] {
+            let (mut t, _) = tester(extra.clone());
+            let card = get_card(&mut t);
+            assert_eq!(card["defaultOutputModes"], json!([mode]), "{extra}");
+            for s in card["skills"].as_array().unwrap() {
+                assert_eq!(s["outputModes"], json!([mode]), "{extra} {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn push_methods_not_supported_when_push_disabled() {
+        let (mut t, _) = tester(json!({}));
+        let id = start_task(&mut t, "m1");
+        for (method, params) in [
+            ("CreateTaskPushNotificationConfig", json!({"taskId": id, "id": "c1", "url": "https://hooks.example.com/x"})),
+            ("GetTaskPushNotificationConfig", json!({"taskId": id, "id": "c1"})),
+            ("ListTaskPushNotificationConfigs", json!({"taskId": id})),
+            ("DeleteTaskPushNotificationConfig", json!({"taskId": id, "id": "c1"})),
+        ] {
+            let r = t.request(rpc(method, params));
+            assert_eq!(rpc_error_code(&r), -32003, "{method}: {}", body(&r));
+            assert_eq!(body(&r)["error"]["data"][0]["reason"], "PUSH_NOTIFICATION_NOT_SUPPORTED");
+        }
+        let r = t.request(rest("GET", &format!("/tasks/{id}/pushNotificationConfigs"), "alice", None));
+        assert_eq!(r.status_code(), 400);
+        let b = body(&r);
+        assert_eq!(b["error"]["status"], "UNIMPLEMENTED");
+        assert_eq!(b["error"]["details"][0]["reason"], "PUSH_NOTIFICATION_NOT_SUPPORTED");
+        // With push enabled, a URL off the allow-list is still InvalidParams.
+        let (mut t, _) = tester(json!({"pushAllowedHosts": ["hooks.example.com"]}));
+        let id = start_task(&mut t, "m1");
+        let r = t.request(rpc("CreateTaskPushNotificationConfig", json!({"taskId": id, "id": "c1", "url": "https://other.example.com/x"})));
+        assert_eq!(rpc_error_code(&r), -32602);
+    }
+
+    #[test]
     fn forged_host_header_not_stored_in_card_cache() {
         let payload = procedures_json(&[("p1", "Refund", "Refund an order")]);
         let (mut t, calls) = tester_with(json!({"discoveryUserId": "svc"}), capabilities_responder(payload));
@@ -1498,6 +1599,28 @@ mod pipeline {
         t.sleep(Duration::from_secs(5));
         send_skill(&mut t, "alice", "m8", Some(&id3), "escalate");
         assert_eq!(calls_to(&calls, "/fin/escalate").len(), 2);
+    }
+
+    #[test]
+    fn repeated_user_escalation_on_escalated_conversation_appends_nothing() {
+        let (mut t, calls) = tester(json!({}));
+        send_skill(&mut t, "alice", "m1", None, "escalate");
+        let history = |t: &mut UnitTest| {
+            let r = t.request(rpc("GetTask", json!({"id": FIN_ESCALATION_ID})));
+            body(&r)["result"]["history"].as_array().map(Vec::len).unwrap_or(0)
+        };
+        let before = history(&mut t);
+        assert!(before >= 1);
+        // New messageIds win fresh claims and reach Fin, which hands back the same (already
+        // escalated) conversation: nothing more is appended to it.
+        for m in ["m2", "m3", "m4"] {
+            t.sleep(Duration::from_secs(1));
+            let r = send_skill(&mut t, "alice", m, None, "escalate");
+            assert_eq!(body(&r)["result"]["task"]["id"], FIN_ESCALATION_ID);
+            assert_eq!(state_of(&body(&r)["result"]["task"]), "TASK_STATE_INPUT_REQUIRED");
+        }
+        assert_eq!(calls_to(&calls, "/fin/escalate").len(), 4);
+        assert_eq!(history(&mut t), before, "a repeat escalation must not grow the event list");
     }
 
     #[test]

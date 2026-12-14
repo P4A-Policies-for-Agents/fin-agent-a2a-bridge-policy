@@ -4,12 +4,12 @@
 //! Every handler takes `(&Ctx, Call)` and returns `Result<Reply, A2aError>`; the dispatcher
 //! in `lib.rs` renders errors for the request's binding.
 
-pub mod card; // Task 11
-pub mod push; // Task 10
+pub mod card; // Agent Card and extended card
+pub mod push; // push notification configs and delivery
 pub mod send;
-pub mod stream; // Task 9
+pub mod stream; // buffered SSE for SendStreamingMessage and SubscribeToTask
 pub mod tasks;
-pub mod webhook; // Task 8
+pub mod webhook; // Fin webhook ingestion
 
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -18,8 +18,13 @@ use serde_json::{json, Value};
 
 use crate::a2a::error::{A2aError, Rendered};
 use crate::a2a::route::{Binding, Call};
+use crate::store::registry::StoreError;
 use crate::store::{Store, TaskHeader};
 use crate::Ctx;
+
+/// Longest task id or push config id accepted on read paths. Minted ids are 64 hex chars and
+/// Fin ids are numeric; ids become storage keys, so anything longer is refused up front.
+pub const MAX_ID_LEN: usize = 128;
 
 /// A successful handler result.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,6 +49,16 @@ pub fn ok(call: &Call, result: Value) -> Reply {
     Reply::Json(Rendered { status: 200, content_type: "application/json", body: body.to_string() })
 }
 
+/// Maps a failed event append for a caller's request. A task at its event cap is the
+/// caller's limit (`InvalidParams`, as for push records); anything else is a storage fault.
+pub(crate) fn append_error(what: &str, e: StoreError) -> A2aError {
+    pdk::logger::warn!("[fin-agent-a2a-bridge] could not record {what}: {e}");
+    match e {
+        StoreError::Full => A2aError::InvalidParams("task has reached its event limit".into()),
+        _ => A2aError::Internal("storage unavailable".into()),
+    }
+}
+
 /// Current time in Unix milliseconds from the PDK clock.
 pub fn now_ms<S: DataStorage>(ctx: &Ctx<'_, S>) -> u64 {
     ctx.timer
@@ -65,6 +80,9 @@ pub async fn load_owned<S: DataStorage>(ctx: &Ctx<'_, S>, task_id: &str) -> Resu
 
 /// [`load_owned`] over a bare store and user, for logic tested without a request context.
 pub async fn owned_header<S: DataStorage>(store: &Store<'_, S>, user: &str, task_id: &str) -> Result<TaskHeader, A2aError> {
+    if task_id.len() > MAX_ID_LEN {
+        return Err(A2aError::InvalidParams("id is too long".into()));
+    }
     match store.load_header(task_id).await {
         Some(h) if h.user_id == user => Ok(h),
         _ => Err(A2aError::TaskNotFound),
@@ -129,6 +147,19 @@ mod tests {
         for k in ["c", "d", "e"] {
             assert!(matches!(uint_param(&p, k), Err(A2aError::InvalidParams(_))), "{k}");
         }
+    }
+
+    #[test]
+    fn overlong_task_id_is_invalid_params_not_a_storage_lookup() {
+        use crate::store::testutil::{block_on, FakeStorage};
+        let fake = FakeStorage::default();
+        let store = Store::new(&fake, "a");
+        let long = "x".repeat(MAX_ID_LEN + 1);
+        let r = block_on(owned_header(&store, "alice", &long));
+        assert!(matches!(r, Err(A2aError::InvalidParams(_))), "{r:?}");
+        assert_eq!(fake.attempts.get(), 0, "rejected before any storage read");
+        let ok_len = "x".repeat(MAX_ID_LEN);
+        assert!(matches!(block_on(owned_header(&store, "alice", &ok_len)), Err(A2aError::TaskNotFound)));
     }
 
     #[test]

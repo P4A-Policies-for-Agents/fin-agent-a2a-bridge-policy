@@ -252,7 +252,11 @@ async fn default_identity_rejects_spoofed_user_header() -> anyhow::Result<()> {
     let (status, ct, text) =
         h.rest_raw("POST", "/message:send", Some("mallory"), Some("1.0"), Some(send_params("id-2", None, true))).await?;
     assert_eq!(status, 400, "{ct} {text}");
-    assert!(text.contains("caller identity is missing"), "{text}");
+    let status_body: serde_json::Value = serde_json::from_str(&text)?;
+    assert_eq!(status_body["error"]["code"], 400, "{text}");
+    assert_eq!(status_body["error"]["status"], "INVALID_ARGUMENT", "{text}");
+    assert_eq!(status_body["error"]["details"][0]["reason"], "INVALID_PARAMS", "{text}");
+    assert_eq!(status_body["error"]["details"][0]["metadata"]["detail"], "caller identity is missing", "{text}");
 
     fin.assert_hits_async(0).await;
     backend.assert_hits_async(0).await;

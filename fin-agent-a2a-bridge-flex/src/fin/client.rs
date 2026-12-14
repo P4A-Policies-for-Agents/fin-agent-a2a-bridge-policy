@@ -138,15 +138,6 @@ pub fn escalate_request(target: EscalateTarget<'_>, context: Option<&str>) -> Fi
     FinRequest { path: "/fin/escalate".to_string(), body: body.to_string() }
 }
 
-#[allow(dead_code)] // `/fin/csat` is not exposed as an A2A skill (out of scope).
-pub fn csat_request(conversation_id: &str, rating: &str, remark: Option<&str>) -> FinRequest {
-    let mut body = json!({ "conversation_id": conversation_id, "rating": rating });
-    if let (Some(r), Some(obj)) = (remark, body.as_object_mut()) {
-        obj.insert("remark".to_string(), json!(r));
-    }
-    FinRequest { path: "/fin/csat".to_string(), body: body.to_string() }
-}
-
 /// `POST /fin/capabilities` with `{"user":{"id":...}}` (live-verified on API 2.18: a `GET`
 /// is a 404 and an empty body is a 422 "User can't be nil").
 pub fn capabilities_request(user_id: &str) -> FinRequest {
@@ -292,12 +283,6 @@ mod tests {
         assert_eq!(v["message"]["body"], "go");
         let p2 = procedure_request("p", "conv-1", "user-9", None).unwrap();
         assert!(json(&p2).get("message").is_none());
-
-        let c = csat_request("conv-1", "good", Some("thanks"));
-        assert_eq!(c.path, "/fin/csat");
-        let v = json(&c);
-        assert_eq!(v["rating"], "good");
-        assert_eq!(v["remark"], "thanks");
     }
 
     #[test]

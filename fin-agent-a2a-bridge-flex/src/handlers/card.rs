@@ -139,16 +139,27 @@ fn description(settings: &Settings) -> String {
     )
 }
 
-fn skill(id: &str, name: &str, description: &str, tags: &[&str]) -> Value {
-    json!({ "id": id, "name": name, "description": description, "tags": tags })
+/// The media type Fin's answers carry, from `responseFormat`: omitted (Fin's default) and
+/// `html` give `text/html`, `markdown` gives `text/markdown`, `plain` gives `text/plain`.
+fn output_mode(response_format: Option<&str>) -> &'static str {
+    match response_format {
+        Some("markdown") => "text/markdown",
+        Some("plain") => "text/plain",
+        _ => "text/html",
+    }
+}
+
+fn skill(id: &str, name: &str, description: &str, tags: &[&str], output_mode: &str) -> Value {
+    json!({ "id": id, "name": name, "description": description, "tags": tags, "outputModes": [output_mode] })
 }
 
 fn build_card(settings: &Settings, url: &str, procedures: &[Procedure]) -> Value {
+    let out = output_mode(settings.response_format.as_deref());
     let mut skills = vec![
-        skill("ask", "Ask Fin", "Ask Fin a support question; follow-up messages continue the conversation.", &["support", "fin"]),
-        skill("escalate", "Escalate to a human", "Hand the conversation over to a human support agent.", &["support", "escalation"]),
+        skill("ask", "Ask Fin", "Ask Fin a support question; follow-up messages continue the conversation.", &["support", "fin"], out),
+        skill("escalate", "Escalate to a human", "Hand the conversation over to a human support agent.", &["support", "escalation"], out),
     ];
-    skills.extend(procedures.iter().map(|p| skill(&procedure_skill_id(&p.id), &p.name, &p.description, &["procedure", "fin"])));
+    skills.extend(procedures.iter().map(|p| skill(&procedure_skill_id(&p.id), &p.name, &p.description, &["procedure", "fin"], out)));
     let interface = |binding: &str| json!({ "url": url, "protocolBinding": binding, "protocolVersion": "1.0" });
     json!({
         "name": "Fin Agent",
@@ -161,7 +172,7 @@ fn build_card(settings: &Settings, url: &str, procedures: &[Procedure]) -> Value
             "extendedAgentCard": true,
         },
         "defaultInputModes": ["text/plain"],
-        "defaultOutputModes": ["text/plain"],
+        "defaultOutputModes": [out],
         "skills": skills,
     })
 }
@@ -169,6 +180,14 @@ fn build_card(settings: &Settings, url: &str, procedures: &[Procedure]) -> Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_mode_follows_response_format() {
+        assert_eq!(output_mode(None), "text/html");
+        assert_eq!(output_mode(Some("html")), "text/html");
+        assert_eq!(output_mode(Some("markdown")), "text/markdown");
+        assert_eq!(output_mode(Some("plain")), "text/plain");
+    }
 
     #[test]
     fn public_url_derivation() {

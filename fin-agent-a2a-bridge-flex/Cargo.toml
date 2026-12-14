@@ -14,7 +14,7 @@ definition_asset_id = { name = "fin-agent-a2a-bridge-policy", version = "0.1.0" 
 implementation_asset_id = "fin-agent-a2a-bridge-policy-flex"
 
 [dependencies]
-pdk = { version = "1.11.0", features = ["experimental", "enable_stop_iteration"] }
+pdk = { version = "1.11.0", features = ["enable_stop_iteration"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc", "raw_value"] }
 anyhow = "1.0"
@@ -23,7 +23,7 @@ sha2 = "0.10"
 subtle = "2.5"
 
 [dev-dependencies]
-pdk-unit = { version = "1.11.0", features = ["experimental", "enable_stop_iteration", "experimental_local_mode"] }
+pdk-unit = { version = "1.11.0", features = ["enable_stop_iteration", "experimental_local_mode"] }
 pdk-test = { version = "1.11.0" }
 # Integration tests (tests/): remote httpmock client, HTTP client, async runtime, and a
 # throwaway TLS certificate generated per run for the in-container Fin TLS terminator.

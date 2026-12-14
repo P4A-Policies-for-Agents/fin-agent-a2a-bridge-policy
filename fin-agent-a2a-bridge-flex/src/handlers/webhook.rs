@@ -14,6 +14,7 @@ use crate::a2a::error::Rendered;
 use crate::config::Settings;
 use crate::fin::model::FinEvent;
 use crate::fin::webhook::{parse_event, verify_signature, WebhookError};
+use crate::store::registry::StoreError;
 use crate::store::Store;
 
 /// Largest webhook body accepted; larger bodies are rejected before any HMAC work.
@@ -69,13 +70,28 @@ pub async fn handle<S: DataStorage>(
         Ok(e) => e,
         // Signed but not one of ours: acknowledge so Fin does not retry, store nothing.
         Err(WebhookError::UnknownEvent(_)) => return ack().into(),
+        // A status this bridge does not know will never parse on a retry either: acknowledge
+        // it (nothing stored) so Fin stops redelivering, and leave a trace.
+        Err(WebhookError::UnknownStatus(s)) => {
+            logger::warn!("[fin-agent-a2a-bridge] webhook event ignored: unknown Fin status '{s}'");
+            return ack().into();
+        }
         Err(_) => return reply(400, r#"{"error":"invalid webhook payload"}"#).into(),
     };
     // Append first (idempotent on the event id), then mark: a failed append stays
     // retryable because Fin's redelivery is not short-circuited by an early marker.
-    if let Err(e) = store.append_event(&event).await {
-        logger::warn!("[fin-agent-a2a-bridge] webhook event not stored: {e}");
-        return reply(500, r#"{"error":"temporarily unavailable"}"#).into();
+    match store.append_event(&event).await {
+        Ok(_) => {}
+        // The task is at its event cap: a redelivery can never succeed, so acknowledge it
+        // (no push, nothing stored) instead of making Fin retry forever.
+        Err(StoreError::Full) => {
+            logger::warn!("[fin-agent-a2a-bridge] webhook event dropped: the task is at its event cap");
+            return ack().into();
+        }
+        Err(e) => {
+            logger::warn!("[fin-agent-a2a-bridge] webhook event not stored: {e}");
+            return reply(500, r#"{"error":"temporarily unavailable"}"#).into();
+        }
     }
     match store.mark_seen(&event.id).await {
         Ok(true) => Ingested { reply: ack(), first_seen: Some(event) },
@@ -233,6 +249,15 @@ mod tests {
         let r = signed(&fake, body);
         assert_eq!((r.status, r.body.as_str()), (200, r#"{"ok":true}"#));
         assert_eq!(fake.attempts.get(), 0);
+    }
+
+    #[test]
+    fn unknown_status_acked_and_ignored() {
+        let fake = FakeStorage::default();
+        let body = br#"{"event_name":"fin_status_updated","conversation_id":"c1","status":"brand_new","created_at_ms":1}"#;
+        let r = signed(&fake, body);
+        assert_eq!((r.status, r.body.as_str()), (200, r#"{"ok":true}"#));
+        assert_eq!(fake.attempts.get(), 0, "nothing stored");
     }
 
     #[test]

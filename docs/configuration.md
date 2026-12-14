@@ -16,13 +16,13 @@ properties may quote the rejected value (for example an unknown region).
 | `accessToken` | string, **required**, sensitive | none | non-empty after trimming | Intercom access token. It is sent as `Authorization: Bearer <token>` on every Fin call and is never accepted from or returned to A2A callers. |
 | `region` | string (enum) | `us` | `us`, `eu`, `au` | Picks the Fin API host: `api.intercom.io`, `api.eu.intercom.io` or `api.au.intercom.io`. The host is registered as an outbound gateway service when the policy starts. |
 | `intercomVersion` | string | `"2.18"` | `<major>.<minor>`, at least `2.14` | Value of the `Intercom-Version` header on every Fin call. See [API versions](fin-integration.md#api-versions). |
-| `responseFormat` | string (enum) | unset | `html`, `markdown` | When set, it is sent to Fin as `response_format`. When unset the field is left out and Fin's default applies (HTML was observed). Fin can refuse an explicit value on some Intercom plans, so leave it unset unless your plan allows it. |
+| `responseFormat` | string (enum) | unset | `html`, `markdown` | When set, it is sent to Fin as `response_format`. When unset the field is left out and Fin's default applies (HTML was observed). Fin can refuse an explicit value on some Intercom plans, so leave it unset unless your plan allows it. The Agent Card's output modes follow this value (`text/html` when unset or `html`, `text/markdown` for `markdown`). |
 
 ### Webhook
 
 | Property | Type | Default | Allowed values | Effect |
 |---|---|---|---|---|
-| `webhookSecret` | string, **required**, sensitive | none | non-empty (not trimmed) | HMAC-SHA256 key that verifies the `X-Fin-Agent-API-Webhook-Signature` header on Fin webhooks. Copy it from the Intercom Developer Hub. |
+| `webhookSecret` | string, **required**, sensitive | none | non-empty after trimming surrounding whitespace | HMAC-SHA256 key that verifies the `X-Fin-Agent-API-Webhook-Signature` header on Fin webhooks. Copy it from the Intercom Developer Hub. |
 | `webhookPath` | string | `/fin/webhook` | must start with `/` | Path that receives Fin webhooks. It matches both with and without the API instance base path, so the callback URL is `<your-gateway-host><base-path><webhookPath>`. |
 
 ### Conversation behaviour
@@ -49,7 +49,7 @@ one, one longer than 256 characters or one with control characters is rejected w
 | Property | Type | Default | Allowed values | Effect |
 |---|---|---|---|---|
 | `taskTtlMs` | integer | `86400000` (24 h) | 1 to 4294967295 | TTL of the remote data store that holds all task state. After it, tasks, events, push configs and dedupe markers expire. |
-| `maxBlockMs` | integer | `30000` | at least 1 | Longest a blocking `SendMessage` waits for the task to settle. It also caps the 10 s streaming window. |
+| `maxBlockMs` | integer | `30000` | at least 1 | Longest a blocking `SendMessage` waits for the task to settle. It also caps the 10 s streaming window. There is no upper bound in the schema, and behaviour of a request held longer than about 31.5 s is unverified. |
 | `pollIntervalMs` | integer | `500` | at least 1, and not more than `maxBlockMs` | Delay between storage reads while a request waits. Lower values answer sooner and read storage more often. |
 | `cardTtlMs` | integer | `300000` (5 min) | at least 1 | How long the procedures discovered for the public agent card are cached. A failed discovery is cached for `min(cardTtlMs, 30000)`. |
 
@@ -57,7 +57,7 @@ one, one longer than 256 characters or one with control characters is rejected w
 
 | Property | Type | Default | Allowed values | Effect |
 |---|---|---|---|---|
-| `pushAllowedHosts` | array of string | empty | each `host` or `host:port`, passing the SSRF checks | The only hosts push notifications can go to. Each entry is registered as an outbound gateway service at start-up. **Empty disables push**: Create rejects every URL, and the card reports `pushNotifications: false`. Entries are trimmed and lowercased, blanks are skipped, and duplicates are removed (`host` and `host:443` are the same). An invalid entry fails configuration, and the error names only its index. |
+| `pushAllowedHosts` | array of string | empty | each `host` or `host:port`, passing the SSRF checks | The only hosts push notifications can go to. Each entry is registered as an outbound gateway service at start-up. **Empty disables push**: the four push config methods answer `PushNotificationNotSupported` (-32003), and the card reports `pushNotifications: false`. Entries are trimmed and lowercased, blanks are skipped, and duplicates are removed (`host` and `host:443` are the same). An invalid entry fails configuration, and the error names only its index. |
 | `streamingMode` | string (enum) | `buffered` | `buffered` | Only buffered streaming exists. The value `relay` is rejected with a message that points to the S5 spike note. See [decisions.md](decisions.md#adr-1-relay-streaming-dropped). |
 
 ### Interactions

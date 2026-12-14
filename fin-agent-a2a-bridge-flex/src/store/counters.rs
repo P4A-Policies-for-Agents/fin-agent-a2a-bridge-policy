@@ -10,17 +10,15 @@ use pdk::data_storage::DataStorage;
 use super::registry::{Store, StoreError};
 
 impl<S: DataStorage> Store<'_, S> {
-    /// Increments this replica's counter `name`; returns its new local value.
-    pub async fn bump_counter(&self, name: &str) -> Result<u32, StoreError> {
+    /// Increments this replica's counter `name`.
+    pub async fn bump_counter(&self, name: &str) -> Result<(), StoreError> {
         let key = self.own_key(&format!("cnt:{name}"));
-        let mut after = 0;
         self.modify::<u32, _>(&key, |n| {
             *n = n.saturating_add(1);
-            after = *n;
             true
         })
         .await?;
-        Ok(after)
+        Ok(())
     }
 
     /// Sum of counter `name` over all replicas; unreadable replicas count as zero.
@@ -49,9 +47,9 @@ mod tests {
         block_on(async {
             a.register_replica().await.unwrap();
             b.register_replica().await.unwrap();
-            assert_eq!(a.bump_counter("x").await.unwrap(), 1);
-            assert_eq!(a.bump_counter("x").await.unwrap(), 2);
-            assert_eq!(b.bump_counter("x").await.unwrap(), 1);
+            a.bump_counter("x").await.unwrap();
+            a.bump_counter("x").await.unwrap();
+            b.bump_counter("x").await.unwrap();
             assert_eq!(a.sum_counter("x").await, 3);
             assert_eq!(b.sum_counter("x").await, 3);
             assert_eq!(a.sum_counter("other").await, 0);

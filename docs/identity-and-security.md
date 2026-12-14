@@ -65,7 +65,26 @@ identities.
 - An empty secret never verifies. The schema also requires the secret.
 - A valid signature only proves the body came from someone who knows the secret. Rotate the
   secret in the Developer Hub and the binding together. A replay of a genuine webhook is
-  harmless: it has the same event id and is de-duplicated.
+  de-duplicated by event id on the replica that saw it, but the marker is per replica and
+  expires, so a replay can re-send push notifications. It cannot change task state. See
+  [limitations.md](limitations.md).
+
+## Notes on trust boundaries
+
+- **Header identity needs overwrite, not append.** In header mode the bridge needs exactly
+  one instance of the header. If the trusted front policy adds the header instead of
+  overwriting it, the client's own instance is still present, the request has two instances
+  and it is rejected as "caller identity is missing".
+- **Webhook exemption.** Exempt the exact webhook path and the `POST` method from the
+  authentication policy, not a prefix. See [deployment.md](deployment.md).
+- **Procedure ids.** Any syntactically safe `run_procedure_<id>` is accepted; Fin decides
+  whether the caller may run it.
+- **Plaintext at rest.** Push secrets and conversation content are stored in plaintext in
+  the remote storage and expire with `taskTtlMs`.
+- **`webhookSecret` strength.** No minimum is enforced; use a long random secret.
+- **Allow-listed push hosts.** The gateway sends client-chosen paths and credentials to them
+  from its own address, so they must not trust that address.
+- **Card cost.** Card requests can drive Fin capability calls; rate-limit them.
 
 ## Push notification SSRF controls
 
@@ -73,7 +92,8 @@ Push URLs come from A2A clients, and the gateway fetches them, so they are a ser
 request forgery risk. Controls (`src/ssrf.rs`, `src/handlers/push.rs`):
 
 - **Operator allow-list.** Only hosts in `pushAllowedHosts` can be targets. Each is
-  registered as a gateway service at start-up. An empty list disables push entirely.
+  registered as a gateway service at start-up. An empty list disables push entirely: the push config methods return
+  `PushNotificationNotSupported` (-32003).
 - **URL checks** on every Create and on every allow-list entry:
   - `https` only;
   - no userinfo, no fragment, no whitespace, control or non-ASCII characters, at most 2048
@@ -107,11 +127,18 @@ trust, and keep the gateway's egress controls as the backstop.
 | Webhook body | 1 MiB | 413 `{"error":"payload too large"}` (the gateway may refuse it earlier with a plain 413) |
 | `messageId` | 1 to 256 characters | `InvalidParams` |
 | Caller identity | 256 characters | rejected as missing identity |
+| Events per task | 500 per replica | `InvalidParams` (a webhook event past the cap is acknowledged and dropped) |
+| Tasks listed per user | newest 200 per replica | older tasks are not listed (`GetTask` still works) |
 | Push configs per task | 5 live | `InvalidParams` |
 | Push URL | 2048 bytes | `InvalidParams` |
 | Fin call timeout | 10 s | `Upstream` "Fin is unreachable" |
 | Push call timeout | 2 s | logged, not retried |
 | New conversations per user | `maxNewConvPerUserHour` (off by default) | `RateLimited` with `Retry-After` |
+
+`maxNewConvPerUserHour` stays off by default. With it off, only Fin's own API rate limit
+bounds how many tasks (and Fin conversations or user-only escalations) one authenticated
+caller can open, and each new task costs storage until `taskTtlMs`. Set it, or put a rate
+limiting policy in front of the bridge, on any deployment exposed to untrusted callers.
 
 The conversation cap protects Fin quota and cost. It is not a security boundary: the count
 is summed across replicas and can briefly under-count, and storage errors fail open. Use a
