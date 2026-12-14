@@ -270,35 +270,42 @@ JSON-RPC errors are HTTP 200 with an in-band error. `data` holds one `google.rpc
 
 ```json
 {"jsonrpc":"2.0","id":2,"error":{"code":-32001,"message":"Task not found",
-  "data":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TASK_NOT_FOUND","domain":"fin-agent-a2a-bridge"}]}}
+  "data":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TASK_NOT_FOUND","domain":"a2a-protocol.org"}]}}
 ```
 
 HTTP+JSON errors use the HTTP status and a `google.rpc.Status` body:
 
 ```json
 {"error":{"code":404,"status":"NOT_FOUND","message":"Task not found",
-  "details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TASK_NOT_FOUND","domain":"fin-agent-a2a-bridge"}]}}
+  "details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TASK_NOT_FOUND","domain":"a2a-protocol.org"}]}}
 ```
+
+`ErrorInfo.domain` is `a2a-protocol.org` for the standard A2A and JSON-RPC reasons, so clients
+and gateway policies that branch on `(domain, reason)` recognise them. The bridge-specific
+reasons (`UPSTREAM_*`, `PAYLOAD_TOO_LARGE` and the -32029 rate limit) use the domain
+`fin-agent-a2a-bridge`. The `domain` column gives it per reason.
 
 `ErrorInfo.metadata.detail` carries the specific reason for `InvalidParams`,
 `InvalidRequest`, `UnsupportedOperation`, `Upstream` and `Internal`. `RateLimited` carries
 `metadata.retryAfterSeconds` (a string) and a `retry-after` response header on both bindings.
 
-| Error | JSON-RPC code | HTTP | `status` | `reason` | Typical cause |
-|---|---|---|---|---|---|
-| VersionNotSupported | -32009 | 400 | FAILED_PRECONDITION | VERSION_NOT_SUPPORTED | Missing or wrong `A2A-Version` |
-| MethodNotFound | -32601 | 404 | NOT_FOUND | METHOD_NOT_FOUND | Unknown method or route, v0.3 name |
-| InvalidParams | -32602 | 400 | INVALID_ARGUMENT | INVALID_PARAMS | Bad message, skill, page size, push config. Missing identity. |
-| TaskNotFound | -32001 | 404 | NOT_FOUND | TASK_NOT_FOUND | Unknown task, another caller's task, unknown push config, Fin 404 |
-| TaskNotCancelable | -32002 | 409 | FAILED_PRECONDITION | TASK_NOT_CANCELLABLE | Cancel on `COMPLETED` or `FAILED` |
-| UnsupportedOperation | -32004 | 400 | UNIMPLEMENTED | UNSUPPORTED_OPERATION | Follow-up on a busy, terminal or stateless task. Subscribe to a terminal task. |
-| UpstreamAuth | -32603 | 502 | UNAVAILABLE | UPSTREAM_AUTH_FAILED | Fin answered 401 or 403 (check `accessToken`) |
-| RateLimited | -32029 | 429 | RESOURCE_EXHAUSTED | RESOURCE_EXHAUSTED | Fin 429, or `maxNewConvPerUserHour` reached |
-| Upstream | -32603 | 502 | UNAVAILABLE | UPSTREAM_ERROR | Other Fin status ("Fin returned HTTP &lt;n&gt;"), "Fin is unreachable" (including the 10 s timeout), "Fin returned an invalid response", an escalation already in progress |
-| Internal | -32603 | 500 | INTERNAL | INTERNAL | "storage unavailable" (a write to the data store failed), "temporarily unavailable" (push config write), serialization failure |
-| ParseError | -32700 | 400 | INVALID_ARGUMENT | PARSE_ERROR | Body is not JSON |
-| InvalidRequest | -32600 | 400 | INVALID_ARGUMENT | INVALID_REQUEST | `jsonrpc` is not `"2.0"`, `method` missing |
-| PayloadTooLarge | -32600 | 413 | INVALID_ARGUMENT | PAYLOAD_TOO_LARGE | Body over 1 MiB |
+| Error | JSON-RPC code | HTTP | `status` | `reason` | `domain` | Typical cause |
+|---|---|---|---|---|---|---|
+| VersionNotSupported | -32009 | 400 | FAILED_PRECONDITION | VERSION_NOT_SUPPORTED | `a2a-protocol.org` | Missing or wrong `A2A-Version` |
+| MethodNotFound | -32601 | 404 | NOT_FOUND | METHOD_NOT_FOUND | `a2a-protocol.org` | Unknown method or route, v0.3 name |
+| InvalidParams | -32602 | 400 | INVALID_ARGUMENT | INVALID_PARAMS | `a2a-protocol.org` | Bad message, skill, page size, push config. Missing identity. |
+| TaskNotFound | -32001 | 404 | NOT_FOUND | TASK_NOT_FOUND | `a2a-protocol.org` | Unknown task, another caller's task, unknown push config, Fin 404 |
+| TaskNotCancelable | -32002 | 409 | FAILED_PRECONDITION | TASK_NOT_CANCELLABLE | `a2a-protocol.org` | Cancel on `COMPLETED` or `FAILED` |
+| PushNotificationNotSupported | -32003 | 400 | UNIMPLEMENTED | PUSH_NOTIFICATION_NOT_SUPPORTED | `a2a-protocol.org` | Any of the four push config methods while push is disabled (`pushAllowedHosts` empty) |
+| UnsupportedOperation | -32004 | 400 | UNIMPLEMENTED | UNSUPPORTED_OPERATION | `a2a-protocol.org` | Follow-up on a busy, terminal or stateless task. Subscribe to a terminal task. |
+| UpstreamAuth | -32603 | 502 | UNAVAILABLE | UPSTREAM_AUTH_FAILED | `fin-agent-a2a-bridge` | Fin answered 401 or 403 (check `accessToken`) |
+| RateLimited | -32029 | 429 | RESOURCE_EXHAUSTED | RESOURCE_EXHAUSTED | `fin-agent-a2a-bridge` | Fin 429, or `maxNewConvPerUserHour` reached |
+| Upstream | -32603 | 502 | UNAVAILABLE | UPSTREAM_ERROR | `fin-agent-a2a-bridge` | Other Fin status ("Fin returned HTTP &lt;n&gt;"), "Fin is unreachable" (including the 10 s timeout), "Fin returned an invalid response", an escalation already in progress |
+| UpstreamProtocol | -32603 | 502 | UNAVAILABLE | UPSTREAM_PROTOCOL | `fin-agent-a2a-bridge` | Fin acknowledged a new task under a different conversation id than the one the bridge sent; nothing is stored |
+| Internal | -32603 | 500 | INTERNAL | INTERNAL | `a2a-protocol.org` | "storage unavailable" (a write to the data store failed), "temporarily unavailable" (push config write), serialization failure |
+| ParseError | -32700 | 400 | INVALID_ARGUMENT | PARSE_ERROR | `a2a-protocol.org` | Body is not JSON |
+| InvalidRequest | -32600 | 400 | INVALID_ARGUMENT | INVALID_REQUEST | `a2a-protocol.org` | `jsonrpc` is not `"2.0"`, `method` missing |
+| PayloadTooLarge | -32600 | 413 | INVALID_ARGUMENT | PAYLOAD_TOO_LARGE | `fin-agent-a2a-bridge` | Body over 1 MiB |
 
 Streaming calls raise every error before the body is built, so a streaming error is a
 plain error response, never an SSE frame.
