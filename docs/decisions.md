@@ -82,6 +82,11 @@ Task state is a pure fold over all replicas' events. Nothing is deleted: removal
 matter. Reads cost one key per replica. Uniqueness guarantees that span replicas (rate cap,
 escalation claim) are best-effort. See [state-and-storage.md](state-and-storage.md).
 
+**Assumption.** Each replica reports a distinct id. Two pods of one gateway registration
+reported distinct ids on a Flex 1.15.0 private-space gateway. Other deployment types were not
+checked, and a gateway that reports one id for several pods would break the per-replica
+isolation this decision relies on.
+
 ## ADR-6: One id for task, context and Fin conversation
 
 **Context.** Fin's `/fin/start` accepts a conversation id chosen by the caller (confirmed

@@ -30,8 +30,17 @@ The `pdk-test` suite in `tests/` runs the built policy in an Omni Gateway contai
 [`fin-agent-a2a-bridge-flex/tests/README.md`](../fin-agent-a2a-bridge-flex/tests/README.md)
 for the scenarios it covers and how to run one of them.
 
-<!-- Integration-test details are owned by the integration-test task and documented in
-tests/README.md; extend this section when that suite lands. -->
+What the suite does and does not prove:
+
+- It uses the production build, so the task store is the PDK remote store. In local mode Flex
+  serves that store from its own in-memory storage, so the tests exercise the remote-store code
+  path but **not Redis**. The Redis half rests on live evidence from deployed gateways, not on
+  a test in this repo.
+- It runs one Flex container, so it cannot show two replicas converging. That behaviour is
+  covered by unit tests on a multi-replica fake store (listed in the tests README).
+- Flex 1.13 builds the policy's own Fin service with the system CA bundle, so the harness
+  mounts a generated test certificate as the container's CA bundle instead of changing the
+  policy.
 
 ## Playground
 
