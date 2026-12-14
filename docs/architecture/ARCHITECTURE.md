@@ -128,8 +128,9 @@ sanitizer the Agent Card applies (`[A-Za-z0-9_-]{1,64}`). Anything else is `Inva
 - Remote store with TTL `taskTtlMs`; a replica registry written at `configure`.
 - **Each replica writes only its own keys; nothing is ever deleted** (deletion is a
   tombstone flag): `pod:{r}:ev:{conversation_id}` (event list, appended under local CAS
-  retry), `pod:{r}:task:{task_id}` (immutable header, `StoreMode::Absent`),
-  `pod:{r}:push:{task_id}` (push configs), `pod:{r}:user:{user_id}` (task index),
+  retry, at most `MAX_EVENTS_PER_TASK` = 500 events), `pod:{r}:task:{task_id}` (immutable header, `StoreMode::Absent`),
+  `pod:{r}:push:{task_id}` (push configs), `pod:{r}:user:{user_id}` (task index, newest `MAX_TASKS_PER_USER` = 200 ids; `ListTasks`
+  pages over it before loading any task),
   `pod:{r}:esc:{minted}` (user-escalate claim and alias), `pod:{r}:seen:{event_id}`
   (webhook dedupe marker), `pod:{r}:cnt:{name}` (per-replica counters, summed on read, for
   the conversation cap) and `pod:{r}:card` (cached procedure list). The shared
@@ -210,8 +211,8 @@ register a cluster for a host it first sees in a request. So:
 - every `pushAllowedHosts` entry is registered as a gateway service in `init` (and built
   identically in `configure`, so cluster names match);
 - `CreateTaskPushNotificationConfig` refuses (InvalidParams) any URL whose host is not on
-  that list. **An empty `pushAllowedHosts` disables push notifications**: Create rejects
-  every URL. The agent card sets `capabilities.pushNotifications` to true only when the list is
+  that list. **An empty `pushAllowedHosts` disables push notifications**: all four push
+  config methods return `PushNotificationNotSupported` (-32003). The agent card sets `capabilities.pushNotifications` to true only when the list is
   non-empty, and its description states that delivery only reaches hosts on the allow-list.
 
 Methods (both bindings): Create, Get, List, Delete. Configs follow task ownership (another
