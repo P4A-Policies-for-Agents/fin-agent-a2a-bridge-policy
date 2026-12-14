@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 
 use crate::a2a::error::{A2aError, Rendered};
 use crate::a2a::route::{Binding, Call};
+use crate::store::registry::StoreError;
 use crate::store::{Store, TaskHeader};
 use crate::Ctx;
 
@@ -42,6 +43,16 @@ pub fn ok(call: &Call, result: Value) -> Reply {
         Binding::HttpJson => result,
     };
     Reply::Json(Rendered { status: 200, content_type: "application/json", body: body.to_string() })
+}
+
+/// Maps a failed event append for a caller's request. A task at its event cap is the
+/// caller's limit (`InvalidParams`, as for push records); anything else is a storage fault.
+pub(crate) fn append_error(what: &str, e: StoreError) -> A2aError {
+    pdk::logger::warn!("[fin-agent-a2a-bridge] could not record {what}: {e}");
+    match e {
+        StoreError::Full => A2aError::InvalidParams("task has reached its event limit".into()),
+        _ => A2aError::Internal("storage unavailable".into()),
+    }
 }
 
 /// Current time in Unix milliseconds from the PDK clock.

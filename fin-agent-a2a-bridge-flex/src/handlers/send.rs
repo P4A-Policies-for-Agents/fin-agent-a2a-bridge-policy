@@ -19,7 +19,7 @@ use pdk::logger;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::{bool_param, load_owned, now_ms, ok, poll_step, Reply};
+use super::{append_error, bool_param, load_owned, now_ms, ok, poll_step, Reply};
 use crate::a2a::error::A2aError;
 use crate::a2a::route::Call;
 use crate::a2a::types::{Message, Role, Task, TaskState};
@@ -179,10 +179,7 @@ async fn record_user_message<S: DataStorage>(
         at_ms,
         EventKind::UserMessage { message_id: input.message_id.clone(), text: input.text.clone() },
     );
-    ctx.store.append_event(&event).await.map(|_| ()).map_err(|e| {
-        logger::warn!("[fin-agent-a2a-bridge] could not record user message: {e}");
-        A2aError::Internal("storage unavailable".into())
-    })
+    ctx.store.append_event(&event).await.map(|_| ()).map_err(|e| append_error("user message", e))
 }
 
 /// Which states of an existing task a skill may act on.
@@ -299,10 +296,7 @@ async fn run_procedure<S: DataStorage>(ctx: &Ctx<'_, S>, input: &Input, procedur
 /// follows `escalatedState`. The id is deterministic, so repeating it is a no-op.
 async fn record_escalated<S: DataStorage>(ctx: &Ctx<'_, S>, conversation_id: &str, at_ms: u64) -> Result<(), A2aError> {
     let event = FinEvent::new(conversation_id, at_ms, EventKind::StatusUpdated { status: FinStatus::Escalated, reason: None });
-    ctx.store.append_event(&event).await.map(|_| ()).map_err(|e| {
-        logger::warn!("[fin-agent-a2a-bridge] could not record escalation: {e}");
-        A2aError::Internal("storage unavailable".into())
-    })
+    ctx.store.append_event(&event).await.map(|_| ()).map_err(|e| append_error("escalation", e))
 }
 
 /// `escalate` without a task: Fin escalates the caller's user and picks the conversation, so
@@ -359,7 +353,15 @@ async fn escalate_by_user<S: DataStorage>(ctx: &Ctx<'_, S>, input: &Input) -> Re
         }
     };
     let header = match ctx.store.load_header(&fin_id).await {
-        Some(h) if h.user_id == ctx.user => h,
+        Some(h) if h.user_id == ctx.user => {
+            // Fin may hand back the user's conversation that is already escalated (a repeat
+            // escalation, or a retry whose bookkeeping completed): a no-op, so repeated
+            // escalations cannot grow the task's event list.
+            if fold::is_escalated(&ctx.store.load_events(&fin_id).await) {
+                return Ok(h);
+            }
+            h
+        }
         Some(_) => return Err(A2aError::TaskNotFound),
         None => {
             let h = TaskHeader { task_id: fin_id.clone(), user_id: ctx.user.to_string(), created_at_ms: at, mode: Mode::Conversation };

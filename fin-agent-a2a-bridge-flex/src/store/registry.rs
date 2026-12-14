@@ -20,6 +20,8 @@ pub enum StoreError {
     Storage(String),
     /// A stored value could not be (de)serialized.
     Codec(String),
+    /// A bounded list is at its cap (see [`super::events::MAX_EVENTS_PER_TASK`]).
+    Full,
 }
 
 impl std::fmt::Display for StoreError {
@@ -29,6 +31,7 @@ impl std::fmt::Display for StoreError {
             StoreError::Contention => write!(f, "storage contention: CAS retries exhausted"),
             StoreError::Storage(e) => write!(f, "storage error: {e}"),
             StoreError::Codec(e) => write!(f, "storage codec error: {e}"),
+            StoreError::Full => write!(f, "storage list is at its cap"),
         }
     }
 }

@@ -1539,6 +1539,28 @@ mod pipeline {
     }
 
     #[test]
+    fn repeated_user_escalation_on_escalated_conversation_appends_nothing() {
+        let (mut t, calls) = tester(json!({}));
+        send_skill(&mut t, "alice", "m1", None, "escalate");
+        let history = |t: &mut UnitTest| {
+            let r = t.request(rpc("GetTask", json!({"id": FIN_ESCALATION_ID})));
+            body(&r)["result"]["history"].as_array().map(Vec::len).unwrap_or(0)
+        };
+        let before = history(&mut t);
+        assert!(before >= 1);
+        // New messageIds win fresh claims and reach Fin, which hands back the same (already
+        // escalated) conversation: nothing more is appended to it.
+        for m in ["m2", "m3", "m4"] {
+            t.sleep(Duration::from_secs(1));
+            let r = send_skill(&mut t, "alice", m, None, "escalate");
+            assert_eq!(body(&r)["result"]["task"]["id"], FIN_ESCALATION_ID);
+            assert_eq!(state_of(&body(&r)["result"]["task"]), "TASK_STATE_INPUT_REQUIRED");
+        }
+        assert_eq!(calls_to(&calls, "/fin/escalate").len(), 4);
+        assert_eq!(history(&mut t), before, "a repeat escalation must not grow the event list");
+    }
+
+    #[test]
     fn escalated_task_stays_input_required_after_fin_resolves() {
         let (mut t, calls) = tester(json!({}));
         let id = start_task(&mut t, "m0");

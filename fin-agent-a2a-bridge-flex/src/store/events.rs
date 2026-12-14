@@ -4,12 +4,18 @@
 //! Keys written by this replica: `pod:{r}:ev:{conv}`, `pod:{r}:task:{id}`,
 //! `pod:{r}:user:{user}`. Reads fan out over every registered replica.
 
+use std::cell::Cell;
+
 use pdk::data_storage::{DataStorage, StoreMode};
 use serde::{Deserialize, Serialize};
 
 use super::registry::{Store, StoreError};
 use crate::config::Mode;
 use crate::fin::model::FinEvent;
+
+/// Most events one replica keeps for one conversation. An append past it is refused with
+/// [`StoreError::Full`], which bounds the size of the list every read deserialises.
+pub const MAX_EVENTS_PER_TASK: usize = 500;
 
 /// Immutable per-task metadata, written once at task creation.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -22,18 +28,29 @@ pub struct TaskHeader {
 
 impl<S: DataStorage> Store<'_, S> {
     /// Appends `event` to this replica's list for its conversation.
-    /// `Ok(true)` when newly appended, `Ok(false)` when this replica already holds the id.
+    /// `Ok(true)` when newly appended, `Ok(false)` when this replica already holds the id,
+    /// `Err(StoreError::Full)` when the list already holds [`MAX_EVENTS_PER_TASK`] events.
     pub async fn append_event(&self, event: &FinEvent) -> Result<bool, StoreError> {
         let key = self.own_key(&format!("ev:{}", event.conversation_id));
-        self.modify::<Vec<FinEvent>, _>(&key, |list| {
-            if list.iter().any(|e| e.id == event.id) {
-                false
-            } else {
-                list.push(event.clone());
-                true
-            }
-        })
-        .await
+        let full = Cell::new(false);
+        let appended = self
+            .modify::<Vec<FinEvent>, _>(&key, |list| {
+                full.set(false);
+                if list.iter().any(|e| e.id == event.id) {
+                    false
+                } else if list.len() >= MAX_EVENTS_PER_TASK {
+                    full.set(true);
+                    false
+                } else {
+                    list.push(event.clone());
+                    true
+                }
+            })
+            .await?;
+        if full.get() {
+            return Err(StoreError::Full);
+        }
+        Ok(appended)
     }
 
     /// Records that this replica has seen webhook event `event_id` (`Absent` write on
@@ -165,6 +182,24 @@ mod tests {
             assert!(!a.append_event(&e).await.unwrap());
             assert!(b.append_event(&e).await.unwrap()); // first seen on b's own list
             assert_eq!(a.load_events("c1").await.len(), 1);
+        });
+    }
+
+    #[test]
+    fn append_refused_at_event_cap() {
+        let fake = FakeStorage::default();
+        let a = Store::new(&fake, "a");
+        block_on(async {
+            for at in 0..MAX_EVENTS_PER_TASK as u64 {
+                assert!(a.append_event(&ev("c1", at, "x")).await.unwrap());
+            }
+            let over = ev("c1", 10_000, "x");
+            assert!(matches!(a.append_event(&over).await, Err(StoreError::Full)));
+            // A duplicate of a stored event is still a no-op, not an error.
+            assert!(!a.append_event(&ev("c1", 0, "x")).await.unwrap());
+            assert_eq!(a.load_events("c1").await.len(), MAX_EVENTS_PER_TASK);
+            // Another conversation is unaffected.
+            assert!(a.append_event(&ev("c2", 1, "x")).await.unwrap());
         });
     }
 

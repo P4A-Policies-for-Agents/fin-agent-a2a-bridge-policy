@@ -6,7 +6,7 @@ use pdk::data_storage::DataStorage;
 use pdk::logger;
 use serde_json::{json, Value};
 
-use super::{bool_param, load_owned, now_ms, ok, trim_history, uint_param, Reply};
+use super::{append_error, bool_param, load_owned, now_ms, ok, trim_history, uint_param, Reply};
 use crate::a2a::error::A2aError;
 use crate::a2a::route::Call;
 use crate::a2a::types::{Task, TaskState};
@@ -133,10 +133,7 @@ pub async fn cancel<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Repl
         TaskState::Completed | TaskState::Failed => return Err(A2aError::TaskNotCancelable),
         TaskState::Submitted | TaskState::Working | TaskState::InputRequired => {
             let event = FinEvent::new(id, now_ms(ctx), EventKind::Canceled);
-            ctx.store.append_event(&event).await.map_err(|e| {
-                logger::warn!("[fin-agent-a2a-bridge] could not record cancellation: {e}");
-                A2aError::Internal("storage unavailable".into())
-            })?;
+            ctx.store.append_event(&event).await.map_err(|e| append_error("cancellation", e))?;
             current(ctx, &header).await
         }
     };

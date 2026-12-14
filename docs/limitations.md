@@ -63,6 +63,9 @@ Each item says whether it comes from the design, from Fin, or is simply unverifi
 - **TTL.** All state expires after `taskTtlMs`. There is no explicit delete, and no archive.
 - **Unknown conversations.** Webhook events for conversations the bridge did not start are
   stored until the TTL.
+- **Event cap: 500 events per task per replica.** Past it, new user messages and cancels
+  are `InvalidParams`, and new Fin webhook events for the task are acknowledged but dropped,
+  so the task stops changing. Start a new task for a conversation that long.
 - **ListTasks cost** grows with the number of tasks the user has within the TTL. Every task
   is folded on each call.
 - **Not encrypted at rest.** Task content and push credentials sit in the gateway store in

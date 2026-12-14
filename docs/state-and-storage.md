@@ -27,12 +27,20 @@ another see the same task.
 | `replica-registry` | Set of replica ids. The only shared key. | At start-up, and re-asserted on every request if this replica is missing |
 | `pod:{r}:task:{id}` | Task header: task id, owner user id, creation time, mode (`conversation` or `stateless-ask`) | Once per task (`Absent`) |
 | `pod:{r}:user:{user}` | List of the user's task ids | When a task is created |
-| `pod:{r}:ev:{conversation}` | This replica's list of events for the conversation (Fin webhook events and local events) | Append per event |
+| `pod:{r}:ev:{conversation}` | This replica's list of events for the conversation (Fin webhook events and local events), at most 500 per replica | Append per event |
 | `pod:{r}:seen:{eventId}` | Marker that this replica has processed a webhook event | First delivery (`Absent`) |
 | `pod:{r}:push:{taskId}` | Push config records and tombstones, at most 20 per replica | Create and Delete |
 | `pod:{r}:esc:{mintedId}` | Claim record for a user-only escalation | See [fin-integration.md](fin-integration.md#escalation) |
 | `pod:{r}:cnt:conv:{user}:{hour}` | This replica's count of new conversations for the rate cap | Before each new Fin conversation, when the cap is on |
 | `pod:{r}:card` | Cached procedure list for the agent card | After a capabilities fetch |
+
+**Event cap.** One replica keeps at most 500 events per conversation
+(`MAX_EVENTS_PER_TASK`). Every append rewrites the whole list and every read deserialises it,
+so the cap bounds both. An append past the cap is refused: a caller's `SendMessage` or
+`CancelTask` gets `InvalidParams` ("task has reached its event limit"), and a webhook event
+for the task is acknowledged with 200 and dropped (a redelivery could never be stored).
+A repeated user-only escalation that Fin answers with a conversation that is already
+escalated appends nothing.
 
 Read-modify-write cycles use CAS with at most 8 retries. If they are exhausted, the request
 fails with an internal error. The registry is the exception: two replicas registering at once

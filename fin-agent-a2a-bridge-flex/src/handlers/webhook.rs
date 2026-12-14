@@ -14,6 +14,7 @@ use crate::a2a::error::Rendered;
 use crate::config::Settings;
 use crate::fin::model::FinEvent;
 use crate::fin::webhook::{parse_event, verify_signature, WebhookError};
+use crate::store::registry::StoreError;
 use crate::store::Store;
 
 /// Largest webhook body accepted; larger bodies are rejected before any HMAC work.
@@ -73,9 +74,18 @@ pub async fn handle<S: DataStorage>(
     };
     // Append first (idempotent on the event id), then mark: a failed append stays
     // retryable because Fin's redelivery is not short-circuited by an early marker.
-    if let Err(e) = store.append_event(&event).await {
-        logger::warn!("[fin-agent-a2a-bridge] webhook event not stored: {e}");
-        return reply(500, r#"{"error":"temporarily unavailable"}"#).into();
+    match store.append_event(&event).await {
+        Ok(_) => {}
+        // The task is at its event cap: a redelivery can never succeed, so acknowledge it
+        // (no push, nothing stored) instead of making Fin retry forever.
+        Err(StoreError::Full) => {
+            logger::warn!("[fin-agent-a2a-bridge] webhook event dropped: the task is at its event cap");
+            return ack().into();
+        }
+        Err(e) => {
+            logger::warn!("[fin-agent-a2a-bridge] webhook event not stored: {e}");
+            return reply(500, r#"{"error":"temporarily unavailable"}"#).into();
+        }
     }
     match store.mark_seen(&event.id).await {
         Ok(true) => Ingested { reply: ack(), first_seen: Some(event) },
