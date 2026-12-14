@@ -17,6 +17,10 @@ use crate::fin::model::FinEvent;
 /// [`StoreError::Full`], which bounds the size of the list every read deserialises.
 pub const MAX_EVENTS_PER_TASK: usize = 500;
 
+/// Most task ids one replica indexes per user. Creating a task at the cap drops the oldest
+/// id from the index: that task still exists (GetTask works) but `ListTasks` no longer lists it.
+pub const MAX_TASKS_PER_USER: usize = 200;
+
 /// Immutable per-task metadata, written once at task creation.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct TaskHeader {
@@ -100,6 +104,10 @@ impl<S: DataStorage> Store<'_, S> {
             if ids.contains(&header.task_id) {
                 false
             } else {
+                if ids.len() >= MAX_TASKS_PER_USER {
+                    let excess = ids.len() + 1 - MAX_TASKS_PER_USER;
+                    ids.drain(..excess);
+                }
                 ids.push(header.task_id.clone());
                 true
             }
@@ -124,13 +132,15 @@ impl<S: DataStorage> Store<'_, S> {
         None
     }
 
-    /// Union of the user's task ids across replicas, first-seen order, de-duped.
+    /// Union of the user's task ids across replicas, de-duped: replica by replica (own
+    /// first), each replica's ids newest first. Only ids are read, so a caller can page over
+    /// them before loading any header or event list.
     pub async fn list_task_ids_by_user(&self, user: &str) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for r in self.replicas().await {
             let key = self.key(&r, &format!("user:{user}"));
             if let Some(ids) = self.get_lenient::<Vec<String>>(&key).await {
-                for id in ids {
+                for id in ids.into_iter().rev() {
                     if !out.contains(&id) {
                         out.push(id);
                     }
@@ -271,6 +281,23 @@ mod tests {
             assert_eq!(b.load_header("t1").await, Some(header("t1", "u")));
             assert_eq!(a.list_task_ids_by_user("u").await, vec!["t1".to_string(), "t2".to_string()]);
             assert_eq!(b.list_task_ids_by_user("u").await, vec!["t2".to_string(), "t1".to_string()]);
+        });
+    }
+
+    #[test]
+    fn user_index_capped_newest_first() {
+        let fake = FakeStorage::default();
+        let a = Store::new(&fake, "a");
+        block_on(async {
+            for i in 0..MAX_TASKS_PER_USER + 3 {
+                assert!(a.put_header(&header(&format!("t{i}"), "u")).await.unwrap());
+            }
+            let ids = a.list_task_ids_by_user("u").await;
+            assert_eq!(ids.len(), MAX_TASKS_PER_USER);
+            assert_eq!(ids[0], format!("t{}", MAX_TASKS_PER_USER + 2), "newest first");
+            assert_eq!(ids[MAX_TASKS_PER_USER - 1], "t3", "the three oldest were dropped");
+            // A dropped task keeps its header.
+            assert!(a.load_header("t0").await.is_some());
         });
     }
 

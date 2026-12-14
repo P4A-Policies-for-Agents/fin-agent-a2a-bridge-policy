@@ -597,6 +597,25 @@ mod pipeline {
     }
 
     #[test]
+    fn list_tasks_pages_before_loading_and_filters_status_within_page() {
+        let (mut t, _) = tester(json!({}));
+        let ids: Vec<String> = (0..5).map(|i| start_task(&mut t, &format!("m{i}"))).collect();
+        inject(&mut t, &ids[3], 1_000, status_event(FinStatus::AwaitingUserReply));
+        let r = t.request(rpc("ListTasks", json!({"pageSize": 2})));
+        let b = body(&r);
+        let got: Vec<&str> = b["result"]["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+        assert_eq!(got, vec![ids[4].as_str(), ids[3].as_str()], "newest indexed first");
+        assert_eq!(b["result"]["totalSize"], 5);
+        assert_eq!(b["result"]["nextPageToken"], "2");
+        // The status filter applies within the page of ids: page 1 holds only ids[3].
+        let r = t.request(rpc("ListTasks", json!({"pageSize": 2, "status": "TASK_STATE_INPUT_REQUIRED"})));
+        let b = body(&r);
+        assert_eq!(b["result"]["tasks"].as_array().map(Vec::len), Some(1));
+        assert_eq!(b["result"]["tasks"][0]["id"], ids[3].as_str());
+        assert_eq!(b["result"]["nextPageToken"], "2");
+    }
+
+    #[test]
     fn rest_get_task_returns_the_task() {
         let (mut t, _) = tester(json!({}));
         let id = start_task(&mut t, "m1");

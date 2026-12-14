@@ -26,7 +26,7 @@ another see the same task.
 |---|---|---|
 | `replica-registry` | Set of replica ids. The only shared key. | At start-up, and re-asserted on every request if this replica is missing |
 | `pod:{r}:task:{id}` | Task header: task id, owner user id, creation time, mode (`conversation` or `stateless-ask`) | Once per task (`Absent`) |
-| `pod:{r}:user:{user}` | List of the user's task ids | When a task is created |
+| `pod:{r}:user:{user}` | List of the user's task ids, the newest 200 per replica | When a task is created |
 | `pod:{r}:ev:{conversation}` | This replica's list of events for the conversation (Fin webhook events and local events), at most 500 per replica | Append per event |
 | `pod:{r}:seen:{eventId}` | Marker that this replica has processed a webhook event | First delivery (`Absent`) |
 | `pod:{r}:push:{taskId}` | Push config records and tombstones, at most 20 per replica | Create and Delete |
@@ -101,7 +101,8 @@ the same way:
 
 - One request reads the registry, then one key per replica for each record it needs.
 - `GetTask` reads the header and the event lists.
-- `ListTasks` folds **every** task of the user on each call, before it filters and pages, so
-  its cost grows with the number of tasks the user has within the TTL.
+- `ListTasks` reads the user's id index (at most 200 ids per replica, oldest dropped
+  first), pages over the ids, and only then loads and folds the tasks of that page, so one
+  call loads at most `pageSize` tasks.
 - The blocking `SendMessage` and the stream re-read the events every `pollIntervalMs`
   (default 500 ms) until the task settles or the wait ends.

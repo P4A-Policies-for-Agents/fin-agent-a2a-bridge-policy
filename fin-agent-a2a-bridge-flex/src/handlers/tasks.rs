@@ -54,8 +54,11 @@ fn state_name(state: TaskState) -> String {
         .unwrap_or_default()
 }
 
-/// ListTasks: the caller's tasks, most recently updated first, optionally filtered by
-/// `contextId` and `status`, paginated by an offset `pageToken`. Artifacts are omitted
+/// ListTasks: the caller's indexed tasks, newest first, optionally filtered by `contextId`
+/// and `status`, paginated by an offset `pageToken` over the id index. Paging happens on the
+/// ids before any header or event list is read, so one call loads at most `pageSize` tasks.
+/// The `status` filter is applied within the page, so a page may hold fewer than `pageSize`
+/// tasks; `totalSize` counts the indexed ids (after `contextId`). Artifacts are omitted
 /// unless `includeArtifacts` is true.
 pub async fn list<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Reply, A2aError> {
     let p = &call.params;
@@ -75,40 +78,34 @@ pub async fn list<S: DataStorage>(ctx: &Ctx<'_, S>, call: Call) -> Result<Reply,
     let history_length = uint_param(p, "historyLength")?;
     let include_artifacts = bool_param(p, "includeArtifacts")?.unwrap_or(false);
 
-    let mut tasks: Vec<Task> = Vec::new();
-    for id in ctx.store.list_task_ids_by_user(ctx.user).await {
-        if context_id.is_some_and(|c| c != id) {
-            continue;
-        }
-        // An index entry without a readable header is skipped (see `put_header`).
-        let Some(header) = ctx.store.load_header(&id).await.filter(|h| h.user_id == ctx.user) else {
-            continue;
-        };
-        let task = current(ctx, &header).await;
-        if status.is_some_and(|s| s != state_name(task.status.state)) {
-            continue;
-        }
-        tasks.push(task);
-    }
-    // RFC 3339 timestamps of one fixed format sort lexicographically.
-    tasks.sort_by(|a, b| b.status.timestamp.cmp(&a.status.timestamp).then_with(|| a.id.cmp(&b.id)));
-
-    let total = tasks.len();
+    let ids: Vec<String> = ctx
+        .store
+        .list_task_ids_by_user(ctx.user)
+        .await
+        .into_iter()
+        .filter(|id| context_id.is_none_or(|c| c == id))
+        .collect();
+    let total = ids.len();
     let page_len = usize::try_from(page_size).unwrap_or(usize::MAX);
     let end = offset.saturating_add(page_len).min(total);
     let next_page_token = if end < total { end.to_string() } else { String::new() };
-    let page: Vec<Task> = tasks
-        .into_iter()
-        .skip(offset)
-        .take(page_len)
-        .map(|mut t| {
-            trim_history(&mut t, history_length);
-            if !include_artifacts {
-                t.artifacts.clear();
-            }
-            t
-        })
-        .collect();
+
+    let mut page: Vec<Task> = Vec::new();
+    for id in ids.iter().skip(offset).take(page_len) {
+        // An index entry without a readable header is skipped (see `put_header`).
+        let Some(header) = ctx.store.load_header(id).await.filter(|h| h.user_id == ctx.user) else {
+            continue;
+        };
+        let mut task = current(ctx, &header).await;
+        if status.is_some_and(|s| s != state_name(task.status.state)) {
+            continue;
+        }
+        trim_history(&mut task, history_length);
+        if !include_artifacts {
+            task.artifacts.clear();
+        }
+        page.push(task);
+    }
     Ok(ok(
         &call,
         json!({

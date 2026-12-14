@@ -177,8 +177,15 @@ history messages. The result is the bare task object.
 | `historyLength` | full | Trims each task's history. |
 | `includeArtifacts` | `false` | When false, artifacts are stripped. |
 
-Only the caller's own tasks are listed. They are sorted by `status.timestamp`, newest
-first, then by id. The result is
+Only the caller's own tasks are listed, from the per-user task index. The index keeps the
+newest 200 task ids per user on each replica; when a new task is created at the cap, the
+oldest id drops out of the index. That task still exists (`GetTask` works until the TTL),
+but `ListTasks` no longer lists it. Tasks are listed in index order, newest created first on
+each replica (own replica first). Paging runs over the ids before any task is loaded, so one
+call folds at most `pageSize` tasks. `contextId` filters the ids; `status` is applied within
+the page, so a filtered page can hold fewer than `pageSize` tasks (keep following
+`nextPageToken`). `totalSize` is the number of indexed ids that match `contextId`. The
+result is
 `{"tasks":[...],"nextPageToken":"<offset or empty>","pageSize":50,"totalSize":<n>}`.
 `nextPageToken` is `""` on the last page.
 

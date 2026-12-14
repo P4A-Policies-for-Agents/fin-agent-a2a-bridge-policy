@@ -66,8 +66,10 @@ Each item says whether it comes from the design, from Fin, or is simply unverifi
 - **Event cap: 500 events per task per replica.** Past it, new user messages and cancels
   are `InvalidParams`, and new Fin webhook events for the task are acknowledged but dropped,
   so the task stops changing. Start a new task for a conversation that long.
-- **ListTasks cost** grows with the number of tasks the user has within the TTL. Every task
-  is folded on each call.
+- **ListTasks lists at most the newest 200 tasks per user per replica.** Older tasks drop
+  out of the index (they stay readable with `GetTask` until the TTL). Order is newest
+  created first, not most recently updated, and the `status` filter applies within each page,
+  so a filtered page can be short.
 - **Not encrypted at rest.** Task content and push credentials sit in the gateway store in
   clear text.
 
