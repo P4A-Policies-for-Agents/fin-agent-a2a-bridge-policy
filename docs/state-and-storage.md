@@ -12,7 +12,12 @@ another see the same task.
 - **Nothing is ever deleted.** Under gossip, a delete can resurrect or destroy entries, so
   removal is modelled as data (tombstones, terminal events) and the TTL cleans up.
 - **Each replica writes only its own keys**, under `pod:{replica}:`. The replica id is the
-  gateway instance name. Reads fan out over every registered replica and merge the results.
+  gateway instance name (the PDK `flex_name`, which is the Envoy node id). On a Flex 1.15.0
+  private-space gateway with two pods, each pod reported its own id (observed on card
+  responses from a diagnostic build), so pods do not share a key set. This was checked on that
+  deployment type only; if a gateway gave two pods the same id, they would share one key set
+  and their CAS writes would no longer be isolated. The policy logs `replica=<id>` when it
+  starts. Reads fan out over every registered replica and merge the results.
   CAS is only safe within one replica under gossip, so this layout avoids lost updates
   between replicas.
 - **Not encrypted at rest.** The policy does not turn on the PDK 1.11 experimental store

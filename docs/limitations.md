@@ -47,6 +47,11 @@ Each item says whether it comes from the design, from Fin, or is simply unverifi
 - **Long blocking calls are unverified.** Blocking `SendMessage` calls of 16.8 s and 31.5 s
   completed on a deployed gateway. Past about 31 s the gateway or an intermediate proxy may
   cut the response. Use `returnImmediately` and polling or push for long tasks.
+- **A follow-up can outlast the blocking window.** A blocking follow-up returns as soon as
+  Fin's close arrives. On one live run the close came after more than 50 s, as `resolved`
+  rather than `awaiting_user_reply`, so the call returned `WORKING` at `maxBlockMs` and the task
+  became `COMPLETED` later. Nothing was lost: `GetTask` showed the full history. Poll
+  `GetTask` or use push when you need the final state.
 - **Configuration changes are slow to apply.** They took about 40 to 47 s to take effect on a
   deployed gateway.
 - **Replication delay between replicas is unmeasured.** A webhook that lands on another
