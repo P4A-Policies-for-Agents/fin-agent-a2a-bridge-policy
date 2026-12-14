@@ -115,7 +115,9 @@ Message rules (`src/handlers/send.rs`):
 - `message` is required and must be a valid A2A `Message`, with `role` `ROLE_USER`.
 - `messageId` must be 1 to 256 characters after trimming. It is the idempotency key: a retry
   of a new-task `SendMessage` with the same caller and `messageId` returns the same task
-  without a second Fin call.
+  without a second Fin call. A follow-up retried with the same `messageId` on the same
+  `taskId` is deduplicated the same way (see
+  [fin-integration.md](fin-integration.md#one-id-taskid--contextid--conversation_id)).
 - Only `text` parts are used. They are joined with newlines, and at least one non-blank text
   part is required. Other part kinds (`raw`, `url`, `data`) are ignored.
 - `taskId` continues an existing task. When both `taskId` and `contextId` are set they must

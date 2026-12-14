@@ -57,6 +57,12 @@ Consequences:
 - Retrying a new-task `SendMessage` with the same `messageId` by the same caller returns the
   existing task without calling Fin again.
 - Two different callers using the same `messageId` get different conversations.
+- Follow-ups and procedure runs on an existing task (`taskId` set) are deduplicated by
+  `messageId` too: before calling `/fin/reply` (or the procedure endpoint) the bridge checks
+  the task's events for a user message with the same `messageId`. If one exists, Fin is not
+  called again and the task is returned as it stands, whatever its state. The check runs on
+  the events visible to the replica, so a retry that races the first request (before its user
+  message is stored or replicated) can still reach Fin twice.
 
 An escalation *without* a task is different: Fin picks the conversation, so the task is
 tracked under the `conversation_id` in Fin's ack. That field is required, and its absence is

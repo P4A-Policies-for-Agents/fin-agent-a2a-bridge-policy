@@ -211,7 +211,20 @@ async fn existing<S: DataStorage>(ctx: &Ctx<'_, S>, task_id: &str, gate: Gate) -
     Ok(header)
 }
 
+/// The caller's task when it already holds a user message with this `messageId`: a retried
+/// follow-up or procedure message, answered with the task as it stands and no second Fin call.
+async fn already_sent<S: DataStorage>(ctx: &Ctx<'_, S>, task_id: &str, input: &Input) -> Result<Option<TaskHeader>, A2aError> {
+    let header = load_owned(ctx, task_id).await?;
+    let sent = ctx.store.load_events(task_id).await.iter().any(|e| {
+        matches!(&e.kind, EventKind::UserMessage { message_id, .. } if *message_id == input.message_id)
+    });
+    Ok(sent.then_some(header))
+}
+
 async fn follow_up<S: DataStorage>(ctx: &Ctx<'_, S>, task_id: &str, input: &Input) -> Result<TaskHeader, A2aError> {
+    if let Some(header) = already_sent(ctx, task_id, input).await? {
+        return Ok(header);
+    }
     let header = existing(ctx, task_id, Gate::AwaitingInput).await?;
     let now = now_ms(ctx);
     let req = reply_request(task_id, ctx.user, &input.text, now, ctx.settings.response_format.as_deref());
@@ -281,6 +294,9 @@ async fn run_procedure<S: DataStorage>(ctx: &Ctx<'_, S>, input: &Input, procedur
     };
     match &input.task_id {
         Some(task_id) => {
+            if let Some(header) = already_sent(ctx, task_id, input).await? {
+                return Ok(header);
+            }
             let header = existing(ctx, task_id, Gate::AwaitingInput).await?;
             let req = build(task_id)?;
             let now = now_ms(ctx);

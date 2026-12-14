@@ -342,6 +342,28 @@ mod pipeline {
     }
 
     #[test]
+    fn retried_followup_same_message_id_calls_fin_once() {
+        let (mut t, calls) = tester(json!({}));
+        let id = start_task(&mut t, "m1");
+        inject(&mut t, &id, 1_000, status_event(FinStatus::AwaitingUserReply));
+        t.sleep(Duration::from_secs(5));
+        let first = t.request(rpc("SendMessage", send_params("m2", Some(&id), true)));
+        assert_eq!(body(&first)["result"]["task"]["id"], id.as_str());
+        // A retry while Fin is still working returns the task, not an error ...
+        let retry = t.request(rpc("SendMessage", send_params("m2", Some(&id), true)));
+        assert_eq!(body(&retry)["result"]["task"]["id"], id.as_str(), "{}", body(&retry));
+        // ... and so does one after Fin asked for input again: Fin is not called a second time.
+        inject(&mut t, &id, 4_000_000_000_000, status_event(FinStatus::AwaitingUserReply));
+        t.sleep(Duration::from_secs(5));
+        let retry = t.request(rpc("SendMessage", send_params("m2", Some(&id), true)));
+        assert_eq!(state_of(&body(&retry)["result"]["task"]), "TASK_STATE_INPUT_REQUIRED");
+        assert_eq!(calls_to(&calls, "/fin/reply").len(), 1);
+        // A new messageId is a new turn.
+        t.request(rpc("SendMessage", send_params("m3", Some(&id), true)));
+        assert_eq!(calls_to(&calls, "/fin/reply").len(), 2);
+    }
+
+    #[test]
     fn followup_while_working_is_rejected() {
         let (mut t, calls) = tester(json!({}));
         let id = start_task(&mut t, "m1");
